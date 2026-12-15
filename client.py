@@ -131,7 +131,9 @@ class CDPBrowser:
         self._reader_task: asyncio.Task[None] | None = None
         self._next_id = 0
         self._pending_cmds: dict[int, asyncio.Future[dict[str, Any]]] = {}
-        self._pending_net: set[str] = set()
+        self._pending_net: dict[str, float] = {}
+        self._main_frame_id: str | None = None
+        self._origin_host: str = ""
         self._loading_frame = False
         self._settled_event = asyncio.Event()
         self._settled_event.set()
@@ -210,19 +212,23 @@ class CDPBrowser:
             method = msg.get("method")
             params = msg.get("params") or {}
             if method == "Page.frameStartedLoading":
-                self._loading_frame = True
-                self._settled_event.clear()
+                fid = str(params.get("frameId", ""))
+                if self._main_frame_id is None or fid == self._main_frame_id:
+                    self._loading_frame = True
+                    self._settled_event.clear()
             elif method == "Page.loadEventFired":
                 self._loading_frame = False
                 if not self._pending_net:
                     self._settled_event.set()
             elif method == "Network.requestWillBeSent":
                 if params.get("type") in TRACKED_RESOURCE_TYPES:
-                    self._pending_net.add(str(params["requestId"]))
-                    self._settled_event.clear()
+                    req_url = str((params.get("request") or {}).get("url", ""))
+                    if not self._origin_host or urlparse(req_url).netloc == self._origin_host:
+                        self._pending_net[str(params["requestId"])] = time.perf_counter()
+                        self._settled_event.clear()
             elif method in ("Network.loadingFinished", "Network.loadingFailed"):
                 req_id = str(params.get("requestId", ""))
-                self._pending_net.discard(req_id)
+                self._pending_net.pop(req_id, None)
                 if not self._pending_net and not self._loading_frame:
                     self._settled_event.set()
 
@@ -236,9 +242,13 @@ class CDPBrowser:
         return await asyncio.wait_for(fut, timeout=15.0)
 
     async def navigate(self, url: str) -> None:
+        self._origin_host = urlparse(url).netloc
+        self._pending_net.clear()
         self._loading_frame = True
         self._settled_event.clear()
-        await self.send("Page.navigate", {"url": url})
+        res = await self.send("Page.navigate", {"url": url})
+        if res.get("frameId"):
+            self._main_frame_id = str(res["frameId"])
         await self.wait_cdp_settled(timeout_s=5.0)
 
     async def wait_cdp_settled(self, timeout_s: float = 1.5) -> bool:
@@ -248,7 +258,12 @@ class CDPBrowser:
             try:
                 await asyncio.wait_for(self._settled_event.wait(), timeout=timeout_s)
             except asyncio.TimeoutError:
-                pass
+                cutoff = time.perf_counter() - timeout_s
+                for rid in [k for k, ts in self._pending_net.items() if ts <= cutoff]:
+                    self._pending_net.pop(rid, None)
+                self._loading_frame = False
+                if not self._pending_net:
+                    self._settled_event.set()
         if waited:
             await self.send(
                 "Runtime.evaluate",
@@ -336,7 +351,7 @@ async def run_stream_benchmark(args: argparse.Namespace, target_url: str, instru
                         "tile_size": args.tile_size,
                         "instruction": instruction,
                         "thinking": args.thinking,
-                        "stateless_single_frame": args.task == "moving_target",
+                        "stateless_single_frame": args.stateless or args.task == "moving_target",
                         "action_format": args.action_format,
                         "fold_threshold": 16,
                         "fold_chunk": 10,
@@ -351,6 +366,8 @@ async def run_stream_benchmark(args: argparse.Namespace, target_url: str, instru
             tile_delta_packets = 0
             full_frame_packets = 0
             spinner_turns = 0
+            s1_steps = 0
+            s2_steps = 0
             cap_ms_list: list[float] = []
             diff_pack_ms_list: list[float] = []
             wire_server_ms_list: list[float] = []
@@ -374,6 +391,8 @@ async def run_stream_benchmark(args: argparse.Namespace, target_url: str, instru
                     mt_now = await browser.evaluate_json("window.__PINEAPPLE_METRICS__")
                     if mt_now and mt_now.get("done"):
                         break
+                elif args.task == "url":
+                    await browser.wait_cdp_settled(timeout_s=1.0)
 
                 rgb, cap_ms = await browser.capture_rgb()
                 cap_ms_list.append(cap_ms)
@@ -405,6 +424,10 @@ async def run_stream_benchmark(args: argparse.Namespace, target_url: str, instru
                 wire_server_ms_list.append((time.perf_counter() - r0) * 1000.0)
                 ttft_ms_list.append(float(act.get("ttft_ms", 0.0)))
                 decode_ms_list.append(float(act.get("decode_ms", 0.0)))
+                if act.get("thinking_used"):
+                    s2_steps += 1
+                else:
+                    s1_steps += 1
 
                 if act.get("done"):
                     e2e_step_ms_list.append((time.perf_counter() - s0) * 1000.0)
@@ -429,14 +452,21 @@ async def run_stream_benchmark(args: argparse.Namespace, target_url: str, instru
                     await asyncio.sleep(0.1)
 
             wall_s = time.perf_counter() - t_run_start
+            if args.screenshot_out:
+                final_rgb, _ = await browser.capture_rgb()
+                args.screenshot_out.parent.mkdir(parents=True, exist_ok=True)
+                Image.fromarray(final_rgb).save(args.screenshot_out, quality=90)
             dom_metrics = await browser.evaluate_json(
-                "window.__PINEAPPLE_METRICS__ || window.__WORKFLOW_STATE__ || {}"
+                "window.__PINEAPPLE_METRICS__ || window.__WORKFLOW_STATE__ || {page_text: (document.body && document.body.innerText || '').slice(0, 600)}"
             )
             return {
                 "mode": "pineapple_stream",
                 "task": args.task,
+                "url": target_url,
                 "session_id": ready["session_id"],
                 "steps": len(e2e_step_ms_list),
+                "s1_steps": s1_steps,
+                "s2_steps": s2_steps,
                 "wall_s": round(wall_s, 3),
                 "bytes_sent_kb": round(bytes_sent / 1024.0, 1),
                 "tile_delta_packets": tile_delta_packets,
@@ -528,7 +558,9 @@ async def run_turnbased_baseline(args: argparse.Namespace, target_url: str, inst
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["stream", "turnbased"], default="stream")
-    parser.add_argument("--task", choices=["moving_target", "workflow"], default="moving_target")
+    parser.add_argument("--task", choices=["moving_target", "workflow", "url"], default="moving_target")
+    parser.add_argument("--url", default="")
+    parser.add_argument("--instruction", default="")
     parser.add_argument("--server-url", default="ws://127.0.0.1:8765")
     parser.add_argument("--vllm-url", default="http://127.0.0.1:8000")
     parser.add_argument("--model", default="Qwen/Qwen3.5-35B-A3B-FP8")
@@ -539,29 +571,39 @@ def main() -> None:
     parser.add_argument("--tile-size", type=int, default=32)
     parser.add_argument("--action-format", choices=["tool", "compact"], default="compact")
     parser.add_argument("--thinking", action="store_true")
+    parser.add_argument("--stateless", action="store_true")
     parser.add_argument("--idle-check-s", type=float, default=0.0)
     parser.add_argument("--turnbased-pause-ms", type=int, default=250)
+    parser.add_argument("--screenshot-out", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
-    http_srv, base_http = start_target_http_server()
+    http_srv = None
     try:
-        if args.task == "moving_target":
-            url = f"{base_http}/moving_target.html?rounds={args.rounds}"
-            instruction = "Click the red TARGET button immediately. If the green COMPLETE banner is shown, call terminate with status success."
+        if args.task == "url":
+            if not args.url or not args.instruction:
+                parser.error("--task url requires --url and --instruction")
+            url = args.url
+            instruction = args.instruction
         else:
-            url = f"{base_http}/workflow_app.html"
-            instruction = (
-                "Search for 'Phoenix', click Edit on order ORD-204 (Phoenix Cloud), "
-                "select Approved, click Save Changes, and once the green SAVED banner appears call terminate with status success."
-            )
+            http_srv, base_http = start_target_http_server()
+            if args.task == "moving_target":
+                url = f"{base_http}/moving_target.html?rounds={args.rounds}"
+                instruction = "Click the red TARGET button immediately. If the green COMPLETE banner is shown, call terminate with status success."
+            else:
+                url = f"{base_http}/workflow_app.html"
+                instruction = (
+                    "Search for 'Phoenix', click Edit on order ORD-204 (Phoenix Cloud), "
+                    "select Approved, click Save Changes, and once the green SAVED banner appears call terminate with status success."
+                )
 
         if args.mode == "stream":
             result = asyncio.run(run_stream_benchmark(args, url, instruction))
         else:
             result = asyncio.run(run_turnbased_baseline(args, url, instruction))
     finally:
-        http_srv.shutdown()
+        if http_srv is not None:
+            http_srv.shutdown()
 
     text = json.dumps(result, indent=2)
     if args.out:
