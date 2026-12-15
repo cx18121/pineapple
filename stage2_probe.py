@@ -25,7 +25,7 @@ from protocol import compute_dirty_tiles, pad_to_tile
 
 
 XML_ACTION_PREFIX = "<tool_call>\n<function=computer_use>\n<parameter=action>\n"
-XML_S1_PREFILL = f"<think>\n\n</think>\n{XML_ACTION_PREFIX}"
+XML_PREFILL_NO_NL = "<tool_call>\n<function=computer_use>\n<parameter=action>"
 XML_PARAM_TEMPLATES: dict[str, tuple[str, str, list[str]]] = {
     "left_click": ("\n</parameter>\n<parameter=coordinate>\n[", "]", ["]"]),
     "double_click": ("\n</parameter>\n<parameter=coordinate>\n[", "]", ["]"]),
@@ -205,6 +205,11 @@ def _run_dirty_vit_block_variants(
     halo: int = 0,
 ) -> tuple[Any, dict[str, Any]]:
     import torch
+    from transformers.models.qwen3_5.modeling_qwen3_5 import (
+        apply_rotary_pos_emb_vision,
+        get_vision_interpolation_indices_and_weights,
+        get_vision_position_ids,
+    )
 
     merge_size = int(visual.spatial_merge_size)
     tiles_h = int(grid_thw[0, 1].item()) // merge_size
@@ -214,33 +219,36 @@ def _run_dirty_vit_block_variants(
     pv = pixel_values.to(device=device, dtype=dtype)
 
     if prev_cache is None or mode == "full" or not dirty_tile_coords:
-        pos_embeds = visual.fast_pos_embed_interpolate(grid_thw)
-        rotary_pos_emb = visual.rot_pos_emb(grid_thw)
-        seq_len = pv.shape[0]
-        rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
-        emb = torch.cat((rotary_pos_emb, rotary_pos_emb), dim=-1)
-        position_embeddings = (emb.cos(), emb.sin())
-        hidden = visual.patch_embed(pv) + pos_embeds.to(dtype=dtype)
-        cu_seqlens = torch.tensor([0, seq_len], device=device, dtype=torch.int32)
+        interp_indices, interp_weights = get_vision_interpolation_indices_and_weights(
+            grid_thw,
+            num_grid_per_side=visual.num_grid_per_side,
+            mode=visual.interpolation_mode,
+            align_corners=visual.interpolation_align_corners,
+            spatial_merge_size=visual.config.spatial_merge_size,
+            kwargs={},
+        )
+        position_ids = get_vision_position_ids(grid_thw, visual.spatial_merge_size, kwargs={})
+        hidden = visual.patch_embed(pv)
+        pos_embeds = (visual.pos_embed(interp_indices) * interp_weights[:, :, None]).sum(1)
+        hidden = hidden + pos_embeds.to(dtype=dtype)
+        position_embeddings = visual.rotary_emb(hidden, position_ids)
+        seq_len = hidden.shape[0]
         layer_kv: list[tuple[Any, Any]] = []
+        cos, sin = position_embeddings
         for blk in visual.blocks:
+            normed = blk.norm1(hidden)
+            qkv = blk.attn.qkv(normed).reshape(seq_len, 3, blk.attn.num_heads, -1).permute(1, 0, 2, 3)
+            q, k, v = qkv.unbind(dim=0)
+            q, k = apply_rotary_pos_emb_vision(q, k, cos, sin)
             if mode == "dirty_kv":
-                normed = blk.norm1(hidden)
-                qkv = blk.attn.qkv(normed).reshape(seq_len, 3, blk.attn.num_heads, -1)
-                q, k, v = qkv.unbind(dim=1)
-                cos, sin = position_embeddings
-                q = _apply_vision_rope(q, cos, sin)
-                k = _apply_vision_rope(k, cos, sin)
                 layer_kv.append((k.detach(), v.detach()))
-                attn_out = _sdpa_unbatched(q, k, v)
-                hidden = hidden + blk.attn.proj(attn_out.reshape(seq_len, -1))
-                hidden = hidden + blk.mlp(blk.norm2(hidden))
-            else:
-                hidden = blk(hidden, cu_seqlens=cu_seqlens, position_embeddings=position_embeddings)
+            attn_out = _sdpa_unbatched(q, k, v)
+            hidden = hidden + blk.attn.proj(attn_out.reshape(seq_len, -1).contiguous())
+            hidden = hidden + blk.mlp(blk.norm2(hidden))
         merged = visual.merger(hidden)
         cache = {
             "pos_embeds": pos_embeds.detach(),
-            "position_embeddings": (position_embeddings[0].detach(), position_embeddings[1].detach()),
+            "position_embeddings": (cos.detach(), sin.detach()),
             "merged": merged.detach(),
             "layer_kv": layer_kv,
         }
@@ -254,11 +262,17 @@ def _run_dirty_vit_block_variants(
     cos_all, sin_all = prev_cache["position_embeddings"]
     cos_sub, sin_sub = cos_all[patch_idx], sin_all[patch_idx]
     hidden_sub = visual.patch_embed(pv[patch_idx]) + pos_embeds_sub.to(dtype=dtype)
+    sub_len = hidden_sub.shape[0]
 
     if mode == "dirty_splice":
-        cu_sub = torch.tensor([0, hidden_sub.shape[0]], device=device, dtype=torch.int32)
         for blk in visual.blocks:
-            hidden_sub = blk(hidden_sub, cu_seqlens=cu_sub, position_embeddings=(cos_sub, sin_sub))
+            normed = blk.norm1(hidden_sub)
+            qkv = blk.attn.qkv(normed).reshape(sub_len, 3, blk.attn.num_heads, -1).permute(1, 0, 2, 3)
+            q_sub, k_sub, v_sub = qkv.unbind(dim=0)
+            q_sub, k_sub = apply_rotary_pos_emb_vision(q_sub, k_sub, cos_sub, sin_sub)
+            attn_out = _sdpa_unbatched(q_sub, k_sub, v_sub)
+            hidden_sub = hidden_sub + blk.attn.proj(attn_out.reshape(sub_len, -1).contiguous())
+            hidden_sub = hidden_sub + blk.mlp(blk.norm2(hidden_sub))
         merged_sub = visual.merger(hidden_sub)
         merged_out = prev_cache["merged"].clone()
         merged_out[tile_idx] = merged_sub
@@ -270,17 +284,16 @@ def _run_dirty_vit_block_variants(
         new_layer_kv: list[tuple[Any, Any]] = []
         for l_idx, blk in enumerate(visual.blocks):
             normed = blk.norm1(hidden_sub)
-            qkv = blk.attn.qkv(normed).reshape(hidden_sub.shape[0], 3, blk.attn.num_heads, -1)
-            q_sub, k_sub, v_sub = qkv.unbind(dim=1)
-            q_sub = _apply_vision_rope(q_sub, cos_sub, sin_sub)
-            k_sub = _apply_vision_rope(k_sub, cos_sub, sin_sub)
+            qkv = blk.attn.qkv(normed).reshape(sub_len, 3, blk.attn.num_heads, -1).permute(1, 0, 2, 3)
+            q_sub, k_sub, v_sub = qkv.unbind(dim=0)
+            q_sub, k_sub = apply_rotary_pos_emb_vision(q_sub, k_sub, cos_sub, sin_sub)
             k_full = prev_cache["layer_kv"][l_idx][0].clone()
             v_full = prev_cache["layer_kv"][l_idx][1].clone()
             k_full[patch_idx] = k_sub
             v_full[patch_idx] = v_sub
             new_layer_kv.append((k_full.detach(), v_full.detach()))
             attn_out = _sdpa_unbatched(q_sub, k_full, v_full)
-            hidden_sub = hidden_sub + blk.attn.proj(attn_out.reshape(hidden_sub.shape[0], -1))
+            hidden_sub = hidden_sub + blk.attn.proj(attn_out.reshape(sub_len, -1).contiguous())
             hidden_sub = hidden_sub + blk.mlp(blk.norm2(hidden_sub))
         merged_sub = visual.merger(hidden_sub)
         merged_out = prev_cache["merged"].clone()
@@ -291,19 +304,6 @@ def _run_dirty_vit_block_variants(
         return merged_out, new_cache
 
     raise ValueError(f"Unknown dirty ViT mode: {mode}")
-
-
-def _rotate_half(x: Any) -> Any:
-    import torch
-
-    half = x.shape[-1] // 2
-    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
-
-
-def _apply_vision_rope(t: Any, cos: Any, sin: Any) -> Any:
-    c = cos.unsqueeze(1).to(dtype=t.dtype)
-    s = sin.unsqueeze(1).to(dtype=t.dtype)
-    return (t * c) + (_rotate_half(t) * s)
 
 
 def _sdpa_unbatched(q: Any, k: Any, v: Any) -> Any:
@@ -640,7 +640,7 @@ def run_xml_jump_bench(base_url: str, model_id: str, frames_dir: Path, limit: in
             "messages": [
                 {"role": "system", "content": sys_tool},
                 {"role": "user", "content": [{"type": "image_url", "image_url": {"url": img_url}}, {"type": "text", "text": f"Task: {instruction}"}]},
-                {"role": "assistant", "content": XML_S1_PREFILL},
+                {"role": "assistant", "content": XML_PREFILL_NO_NL},
             ],
             "tools": [COMPUTER_USE_TOOL],
             "continue_final_message": True,
@@ -653,7 +653,7 @@ def run_xml_jump_bench(base_url: str, model_id: str, frames_dir: Path, limit: in
             "chat_template_kwargs": {"enable_thinking": False},
         }
         txt, ttft, dec, _ = _stream_completion(client, "/v1/chat/completions", payload)
-        full_xml = f"{XML_ACTION_PREFIX}{txt}"
+        full_xml = f"{XML_PREFILL_NO_NL}{txt}"
         if "<parameter=coordinate>" in full_xml and not full_xml.rstrip().endswith("]"):
             full_xml += "]"
         if "</tool_call>" not in full_xml:
@@ -670,11 +670,11 @@ def run_xml_jump_bench(base_url: str, model_id: str, frames_dir: Path, limit: in
         ]
         p1 = {
             "model": model_id,
-            "messages": [*base_msgs, {"role": "assistant", "content": XML_S1_PREFILL}],
+            "messages": [*base_msgs, {"role": "assistant", "content": XML_PREFILL_NO_NL}],
             "tools": [COMPUTER_USE_TOOL],
             "continue_final_message": True,
             "add_generation_prompt": False,
-            "stop": ["\n"],
+            "stop": ["</parameter>"],
             "max_tokens": 8,
             "temperature": 0.0,
             "stream": True,
@@ -687,7 +687,7 @@ def run_xml_jump_bench(base_url: str, model_id: str, frames_dir: Path, limit: in
         if tpl[0]:
             p2 = {
                 "model": model_id,
-                "messages": [*base_msgs, {"role": "assistant", "content": f"{XML_S1_PREFILL}{clean_act}{tpl[0]}"}],
+                "messages": [*base_msgs, {"role": "assistant", "content": f"{XML_ACTION_PREFIX}{clean_act}{tpl[0]}"}],
                 "tools": [COMPUTER_USE_TOOL],
                 "continue_final_message": True,
                 "add_generation_prompt": False,
@@ -734,15 +734,21 @@ def run_xml_jump_bench(base_url: str, model_id: str, frames_dir: Path, limit: in
         img0 = encode_jpeg_data_url(seq[0][1], 90)
         for fn in runners.values():
             fn(img0)
-        for _, rgb in seq:
-            img_url = encode_jpeg_data_url(rgb, 90)
-            ref_res, ref_ttft, ref_dec = _run_stock_tool(img_url)
+        for f_idx, (_, rgb) in enumerate(seq):
+            def _nonce_img(m_id: int) -> str:
+                arr = rgb.copy()
+                arr[:8, :8, 0] = (m_id * 59 + f_idx * 17) % 256
+                arr[:8, :8, 1] = (m_id * 113 + f_idx * 31) % 256
+                arr[:8, :8, 2] = (m_id * 197 + f_idx * 47) % 256
+                return encode_jpeg_data_url(arr, 90)
+
+            ref_res, ref_ttft, ref_dec = _run_stock_tool(_nonce_img(0))
             stats["tool_stock"]["ttft"].append(ref_ttft)
             stats["tool_stock"]["dec"].append(ref_dec)
             stats["tool_stock"]["tot"].append(ref_ttft + ref_dec)
             stats["tool_stock"]["px_err"].append(0.0)
-            for name in ("tool_prefix_stop", "tool_2hop_jump", "compact"):
-                res, ttft, dec = runners[name](img_url)
+            for m_id, name in enumerate(("tool_prefix_stop", "tool_2hop_jump", "compact"), start=1):
+                res, ttft, dec = runners[name](_nonce_img(m_id))
                 err = float(np.hypot(res.x - ref_res.x, res.y - ref_res.y)) if res.action == ref_res.action else 999.0
                 stats[name]["ttft"].append(ttft)
                 stats[name]["dec"].append(dec)
