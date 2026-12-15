@@ -416,7 +416,15 @@ def run_mrope_prune(
             n_img = int(img_mask.sum().item())
             inputs_embeds[0, img_mask] = img_embeds[:n_img]
 
-            pos_ids, rope_deltas = inner.get_rope_index(input_ids=input_ids, image_grid_thw=grid_thw, attention_mask=inputs["attention_mask"])
+            mm_types = inputs.get("mm_token_type_ids")
+            if mm_types is None:
+                mm_types = (input_ids == image_token_id).long()
+            pos_ids, rope_deltas = inner.get_rope_index(
+                input_ids=input_ids,
+                mm_token_type_ids=mm_types,
+                image_grid_thw=grid_thw,
+                attention_mask=inputs["attention_mask"],
+            )
             inner.rope_deltas = rope_deltas
 
             keep_tiles = select_salient_tiles(padded, keep_ratio, tile_size=32)
