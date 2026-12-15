@@ -7,6 +7,7 @@ shift || true
 
 RUN_ID=""
 PORT=""
+WS_URL_OVERRIDE=""
 BACKEND="mock"
 VLLM_URL="http://127.0.0.1:8000"
 MODEL="Qwen/Qwen3.5-35B-A3B-FP8"
@@ -17,6 +18,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --run-id) RUN_ID="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
+    --ws-url) WS_URL_OVERRIDE="$2"; shift 2 ;;
     --backend) BACKEND="$2"; shift 2 ;;
     --vllm-url) VLLM_URL="$2"; shift 2 ;;
     --model) MODEL="$2"; shift 2 ;;
@@ -39,6 +41,18 @@ pick_free_port() {
   python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
 }
 
+resolve_ws_url() {
+  if [[ -n "$WS_URL_OVERRIDE" ]]; then
+    echo "$WS_URL_OVERRIDE"
+    return 0
+  fi
+  if [[ ! -f "$STATE_FILE" ]]; then
+    echo "error: no active state for run-id ${RUN_ID} and no --ws-url supplied" >&2
+    return 1
+  fi
+  python3 -c "import json; print(json.load(open('$STATE_FILE'))['ws_url'])"
+}
+
 ws_handshake_check() {
   local ws_url="$1"
   (cd "$REPO_ROOT" && uv run python - "$ws_url" << 'PY'
@@ -46,9 +60,9 @@ import asyncio, json, sys, websockets
 from protocol import MSG_OPEN, MSG_READY, pack_json_msg, unpack_msg
 
 async def check(url: str) -> None:
-    async with websockets.connect(url, open_timeout=3) as ws:
+    async with websockets.connect(url, open_timeout=5) as ws:
         await ws.send(pack_json_msg(MSG_OPEN, {"width": 64, "height": 64, "tile_size": 32, "instruction": "doctor"}))
-        mt, payload = unpack_msg(bytes(await asyncio.wait_for(ws.recv(), timeout=3)))
+        mt, payload = unpack_msg(bytes(await asyncio.wait_for(ws.recv(), timeout=5)))
         assert mt == MSG_READY and "session_id" in payload, f"bad handshake: {mt} {payload}"
         print(json.dumps({"handshake_ok": True, "session_id": payload["session_id"]}))
 
@@ -123,44 +137,59 @@ PY
     ;;
 
   doctor)
-    if [[ ! -f "$STATE_FILE" ]]; then
-      echo "error: no active state for run-id ${RUN_ID} (${STATE_FILE})" >&2
+    mkdir -p "$ARTIFACT_DIR"
+    if [[ -z "$WS_URL_OVERRIDE" && ! -f "$STATE_FILE" ]]; then
+      echo "error: no active state for run-id ${RUN_ID} (${STATE_FILE}) and no --ws-url supplied" >&2
       exit 1
     fi
-    mkdir -p "$ARTIFACT_DIR"
-    (cd "$REPO_ROOT" && uv run python - "$STATE_FILE" "${ARTIFACT_DIR}/doctor.json" << 'PY'
+    (cd "$REPO_ROOT" && uv run python - "$STATE_FILE" "$WS_URL_OVERRIDE" "$RUN_ID" "${ARTIFACT_DIR}/doctor.json" << 'PY'
 import asyncio, json, os, platform, subprocess, sys
 from pathlib import Path
 import websockets
 from client import find_chromium_binary
 from protocol import MSG_OPEN, MSG_READY, pack_json_msg, unpack_msg
 
-state = json.loads(Path(sys.argv[1]).read_text())
-out_path = Path(sys.argv[2])
-pid = int(state["pid"])
-pid_alive = True
-try:
-    os.kill(pid, 0)
-except OSError:
-    pid_alive = False
+state_path = Path(sys.argv[1])
+ws_override = sys.argv[2]
+run_id = sys.argv[3]
+out_path = Path(sys.argv[4])
 
-port_owner_ok = False
-try:
-    lsof_out = subprocess.check_output(["lsof", "-nP", f"-iTCP:{state['port']}", "-sTCP:LISTEN", "-t"], text=True).split()
-    port_owner_ok = str(pid) in lsof_out
-except Exception:
+remote_mode = bool(ws_override)
+if remote_mode:
+    ws_url = ws_override
+    pid = None
+    pid_alive = None
+    port = None
+    port_owner_ok = None
+    backend = "remote"
+else:
+    state = json.loads(state_path.read_text())
+    ws_url = state["ws_url"]
+    pid = int(state["pid"])
+    port = int(state["port"])
+    backend = state["backend"]
+    pid_alive = True
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        pid_alive = False
     port_owner_ok = False
+    try:
+        lsof_out = subprocess.check_output(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], text=True).split()
+        port_owner_ok = str(pid) in lsof_out
+    except Exception:
+        port_owner_ok = False
 
 async def check_ws(url: str) -> dict:
-    async with websockets.connect(url, open_timeout=3) as ws:
+    async with websockets.connect(url, open_timeout=5) as ws:
         await ws.send(pack_json_msg(MSG_OPEN, {"width": 64, "height": 64, "tile_size": 32, "instruction": "doctor"}))
-        mt, payload = unpack_msg(bytes(await asyncio.wait_for(ws.recv(), timeout=3)))
+        mt, payload = unpack_msg(bytes(await asyncio.wait_for(ws.recv(), timeout=5)))
         return {"ok": mt == MSG_READY and "session_id" in payload, "session_id": payload.get("session_id")}
 
 ws_res = {"ok": False, "error": "pid dead"}
-if pid_alive:
+if remote_mode or pid_alive:
     try:
-        ws_res = asyncio.run(check_ws(state["ws_url"]))
+        ws_res = asyncio.run(check_ws(ws_url))
     except Exception as exc:
         ws_res = {"ok": False, "error": str(exc)}
 
@@ -179,18 +208,20 @@ if platform.system() == "Darwin":
     except Exception as exc:
         mac_info = {"error": str(exc)}
 
+healthy = bool(ws_res.get("ok")) if remote_mode else bool(pid_alive and port_owner_ok and ws_res.get("ok"))
 report = {
-    "run_id": state["run_id"],
+    "run_id": run_id,
+    "remote_mode": remote_mode,
     "pid": pid,
     "pid_alive": pid_alive,
-    "port": state["port"],
+    "port": port,
     "port_owner_ok": port_owner_ok,
-    "ws_url": state["ws_url"],
-    "backend": state["backend"],
+    "ws_url": ws_url,
+    "backend": backend,
     "ws_handshake": ws_res,
     "chromium_binary": chromium,
     "mac_desktop": mac_info,
-    "healthy": bool(pid_alive and port_owner_ok and ws_res.get("ok")),
+    "healthy": healthy,
 }
 out_path.write_text(json.dumps(report, indent=2) + "\n")
 print(json.dumps(report, indent=2))
@@ -201,16 +232,12 @@ PY
     ;;
 
   run-browser)
-    if [[ ! -f "$STATE_FILE" ]]; then
-      echo "error: no active state for run-id ${RUN_ID}" >&2
-      exit 1
-    fi
     if [[ -z "$TASK" ]]; then
-      echo "error: --task moving_target|workflow is required" >&2
+      echo "error: --task moving_target|workflow|url is required" >&2
       exit 2
     fi
+    WS_URL="$(resolve_ws_url)"
     mkdir -p "$ARTIFACT_DIR"
-    WS_URL="$(python3 -c "import json; print(json.load(open('$STATE_FILE'))['ws_url'])")"
     OUT_JSON="${ARTIFACT_DIR}/browser_${TASK}.json"
     (
       cd "$REPO_ROOT"
@@ -219,24 +246,44 @@ PY
         --task "$TASK" \
         --server-url "$WS_URL" \
         --out "$OUT_JSON" \
-        "${EXTRA_ARGS[@]}" \
+        ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
         > "${ARTIFACT_DIR}/browser_${TASK}.stdout.txt" \
         2> "${ARTIFACT_DIR}/browser_${TASK}.stderr.txt"
     )
     cat "$OUT_JSON"
     ;;
 
+  run-aim)
+    WS_URL="$(resolve_ws_url)"
+    mkdir -p "$ARTIFACT_DIR"
+    OUT_JSON="${ARTIFACT_DIR}/aim_trainer.json"
+    SHOT_JPG="${ARTIFACT_DIR}/aim_trainer_final.jpg"
+    (
+      cd "$REPO_ROOT"
+      uv run python client.py \
+        --mode stream \
+        --task url \
+        --url "https://humanbenchmark.com/tests/aim" \
+        --instruction "Play the Human Benchmark Aim Trainer: click the target circles until all 30 are completed and the final Average time per target score appears, then call terminate with status success." \
+        --server-url "$WS_URL" \
+        --action-format tool \
+        --max-steps 45 \
+        --screenshot-out "$SHOT_JPG" \
+        --out "$OUT_JSON" \
+        ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+        > "${ARTIFACT_DIR}/aim_trainer.stdout.txt" \
+        2> "${ARTIFACT_DIR}/aim_trainer.stderr.txt"
+    )
+    cat "$OUT_JSON"
+    ;;
+
   run-mac-dry)
-    if [[ ! -f "$STATE_FILE" ]]; then
-      echo "error: no active state for run-id ${RUN_ID}" >&2
-      exit 1
-    fi
     if [[ -z "$TASK" ]]; then
       echo "error: --task is required" >&2
       exit 2
     fi
+    WS_URL="$(resolve_ws_url)"
     mkdir -p "$ARTIFACT_DIR"
-    WS_URL="$(python3 -c "import json; print(json.load(open('$STATE_FILE'))['ws_url'])")"
     (
       cd "$REPO_ROOT"
       BEFORE_POS="$(uv run python -c 'from mac_client import MacDesktop; d=MacDesktop(); d.start(); print(d.mouse_pos()); d.close()')"
@@ -244,12 +291,13 @@ PY
         --server-url "$WS_URL" \
         --task "$TASK" \
         --dry-run \
-        "${EXTRA_ARGS[@]}" \
+        ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
         > "${ARTIFACT_DIR}/mac_dry.stdout.txt" \
         2> "${ARTIFACT_DIR}/mac_dry.stderr.txt"
       AFTER_POS="$(uv run python -c 'from mac_client import MacDesktop; d=MacDesktop(); d.start(); print(d.mouse_pos()); d.close()')"
       RUN_DIR="$(grep -oE 'trace_dir=[^ ]+' "${ARTIFACT_DIR}/mac_dry.stdout.txt" | head -n 1 | cut -d= -f2)"
       if [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]]; then
+        rm -rf "${ARTIFACT_DIR}/mac_run"
         cp -R "$RUN_DIR" "${ARTIFACT_DIR}/mac_run"
       fi
       python3 - "$BEFORE_POS" "$AFTER_POS" "$RUN_DIR" "${ARTIFACT_DIR}/mac_dry_check.json" << 'PY'
@@ -298,7 +346,7 @@ PY
     ;;
 
   *)
-    echo "usage: control-pineapple <start|doctor|run-browser|run-mac-dry|stop> --run-id <id> [options]" >&2
+    echo "usage: control-pineapple <start|doctor|run-browser|run-aim|run-mac-dry|stop> --run-id <id> [options]" >&2
     exit 2
     ;;
 esac
