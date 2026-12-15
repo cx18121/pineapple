@@ -58,6 +58,7 @@ COMPACT_ACTION_REGEX = (
     r"|double_click\(\d{1,4},\d{1,4}\)"
     r"|right_click\(\d{1,4},\d{1,4}\)"
     r"|type\(\d{1,4},\d{1,4},\"[^\"\\]{1,200}\"\)"
+    r"|type\(\"[^\"\\]{1,200}\"\)"
     r"|key\([A-Za-z0-9_+\-]{1,32}\)"
     r"|scroll\(\d{1,4},\d{1,4},-?\d{1,4}\)"
     r"|wait\(\)"
@@ -86,7 +87,7 @@ def build_system_prompt(action_format: str, os_hint: str) -> str:
         return (
             f"{core}\n"
             "Output ONLY one compact action with no surrounding text:\n"
-            "click(x,y) | double_click(x,y) | right_click(x,y) | type(x,y,\"text\") | key(Name) | scroll(x,y,dy) | wait() | done()"
+            "click(x,y) | double_click(x,y) | right_click(x,y) | type(x,y,\"text\") | type(\"text\") | key(Name) | scroll(x,y,dy) | wait() | done()"
         )
     return f"{core}\nEmit exactly one computer_use tool call per turn."
 
@@ -103,7 +104,7 @@ class SessionConfig:
     fold_threshold: int = 16
     fold_chunk: int = 10
     max_tokens_act: int = 96
-    max_tokens_think: int = 512
+    max_tokens_think: int = 1024
 
 
 @dataclass(frozen=True)
@@ -194,6 +195,9 @@ def parse_compact_action(text: str, width: int, height: int, frame_id: int) -> A
     if m:
         px, py, nx, ny = norm_to_px(float(m.group(1)), float(m.group(2)), width, height)
         return ActionResult(frame_id=frame_id, action="type_at", x=px, y=py, norm_x=nx, norm_y=ny, text=m.group(3))
+    m = re.search(r'\btype\(\s*"([^"]*)"\s*\)', s)
+    if m:
+        return ActionResult(frame_id=frame_id, action="type", text=m.group(1))
     m = re.search(r"\bkey\(\s*([A-Za-z0-9_+\-]+)\s*\)", s)
     if m:
         return ActionResult(frame_id=frame_id, action="key", key=m.group(1))
@@ -262,6 +266,7 @@ class _VLLMSession:
     state_tracker: VisualStateTracker = field(default_factory=VisualStateTracker)
     step_count: int = 0
     last_entropy: float = 0.0
+    pending_error: str = ""
 
 
 def token_entropy_stats(logprob_items: list[dict[str, Any]]) -> tuple[float, float]:
@@ -333,7 +338,9 @@ class VLLMBackend:
         revisits = sess.state_tracker.observe(canvas_rgb)
 
         escalation_reason = ""
-        if revisits >= 1 and not cfg.stateless_single_frame:
+        if sess.pending_error and not cfg.stateless_single_frame:
+            escalation_reason = "parse_recovery"
+        elif revisits >= 1 and not cfg.stateless_single_frame:
             escalation_reason = f"state_revisit:{revisits}"
         elif sess.last_entropy >= 0.85 and not cfg.stateless_single_frame:
             escalation_reason = f"high_entropy:{sess.last_entropy:.2f}"
@@ -369,6 +376,9 @@ class VLLMBackend:
                 )
             else:
                 prompt_text = "Next action." if compact else "Current screen. Emit the next computer_use call."
+            if sess.pending_error:
+                prompt_text = f"{sess.pending_error}\n{prompt_text}"
+                sess.pending_error = ""
             sess.messages.append(
                 {
                     "role": "user",
@@ -483,11 +493,20 @@ class VLLMBackend:
         if compact:
             parsed_compact = parse_compact_action(content, cfg.width, cfg.height, frame_id)
             if not cfg.stateless_single_frame:
-                assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
-                if reasoning:
-                    assistant_msg["reasoning_content"] = reasoning
-                sess.messages.append(assistant_msg)
-            sess.step_count += 1
+                if parsed_compact is not None:
+                    assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
+                    if reasoning:
+                        assistant_msg["reasoning_content"] = reasoning
+                    sess.messages.append(assistant_msg)
+                    sess.step_count += 1
+                else:
+                    sess.messages.pop()
+                    sess.pending_error = (
+                        "Previous response ended without a valid compact action. "
+                        "Keep reasoning brief and output one compact action."
+                    )
+            else:
+                sess.step_count += 1
             base = parsed_compact or ActionResult(
                 frame_id=frame_id,
                 action="wait",
@@ -543,15 +562,14 @@ class VLLMBackend:
                     }
                 )
             else:
-                sess.messages.append({"role": "assistant", "content": content})
-                sess.messages.append(
-                    {
-                        "role": "user",
-                        "content": f"Error: {raw_error or 'emit one valid computer_use tool call'}.",
-                    }
+                sess.messages.pop()
+                sess.pending_error = (
+                    f"Previous response failed ({raw_error or 'missing tool call'}). "
+                    "Keep reasoning brief and emit one valid computer_use tool call."
                 )
 
-        sess.step_count += 1
+        if parsed_args is not None or cfg.stateless_single_frame:
+            sess.step_count += 1
         base = (
             parse_action_args(parsed_args, cfg.width, cfg.height, frame_id)
             if parsed_args is not None
