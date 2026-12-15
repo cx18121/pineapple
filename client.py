@@ -525,7 +525,7 @@ async def run_turnbased_baseline(args: argparse.Namespace, target_url: str, inst
                     break
 
             rgb, _ = await browser.capture_rgb()
-            res = await asyncio.to_thread(backend.step, sid, rgb, step_idx, False)
+            res = await backend.step(sid, rgb, step_idx, False)
             ttft_ms_list.append(res.ttft_ms)
             decode_ms_list.append(res.decode_ms)
             if res.done:
@@ -552,7 +552,7 @@ async def run_turnbased_baseline(args: argparse.Namespace, target_url: str, inst
         }
     finally:
         backend.close_session(sid)
-        backend.close()
+        await backend.close()
         await browser.close()
 
 

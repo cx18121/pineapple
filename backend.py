@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import asdict, dataclass, field, replace
 from io import BytesIO
@@ -64,6 +65,8 @@ COMPACT_ACTION_REGEX = (
     r"|wait\(\)"
     r"|done\(\))"
 )
+
+XML_TOOL_PREFILL = "<tool_call>\n<function=computer_use>\n<parameter=action>"
 
 FLOAT_ROUND_SPEC = {
     "server_ms": 2,
@@ -145,7 +148,7 @@ class ActionResult:
 
 class SessionBackend(Protocol):
     def open_session(self, session_id: str, config: SessionConfig) -> None: ...
-    def step(
+    async def step(
         self,
         session_id: str,
         canvas_rgb: np.ndarray,
@@ -153,6 +156,7 @@ class SessionBackend(Protocol):
         force_thinking: bool = False,
     ) -> ActionResult: ...
     def close_session(self, session_id: str) -> None: ...
+    async def close(self) -> None: ...
 
 
 def encode_jpeg_data_url(rgb: np.ndarray, quality: int = 90) -> str:
@@ -303,15 +307,15 @@ class VLLMBackend:
         self.model = model
         self.jpeg_quality = jpeg_quality
         self._sessions: dict[str, _VLLMSession] = {}
-        self._client = httpx.Client(
+        self._client = httpx.AsyncClient(
             base_url=self.base_url,
             headers={"Authorization": "Bearer EMPTY"},
             timeout=120.0,
-            limits=httpx.Limits(max_connections=128, max_keepalive_connections=64),
+            limits=httpx.Limits(max_connections=256, max_keepalive_connections=128),
         )
 
-    def close(self) -> None:
-        self._client.close()
+    async def close(self) -> None:
+        await self._client.aclose()
 
     def open_session(self, session_id: str, config: SessionConfig) -> None:
         sys_prompt = build_system_prompt(config.action_format, config.os_hint)
@@ -324,7 +328,7 @@ class VLLMBackend:
     def close_session(self, session_id: str) -> None:
         self._sessions.pop(session_id, None)
 
-    def step(
+    async def step(
         self,
         session_id: str,
         canvas_rgb: np.ndarray,
@@ -350,7 +354,7 @@ class VLLMBackend:
             escalation_reason = "initial_plan"
 
         use_thinking = cfg.thinking or bool(escalation_reason)
-        img_url = encode_jpeg_data_url(canvas_rgb, quality=self.jpeg_quality)
+        img_url = await asyncio.to_thread(encode_jpeg_data_url, canvas_rgb, self.jpeg_quality)
 
         if cfg.stateless_single_frame:
             user_suffix = "Emit one compact action." if compact else "Emit one computer_use call."
@@ -390,9 +394,15 @@ class VLLMBackend:
             )
             request_messages = sess.messages
 
+        use_xml_jump = (not compact) and (not use_thinking)
+        payload_messages = (
+            [*request_messages, {"role": "assistant", "content": XML_TOOL_PREFILL}]
+            if use_xml_jump
+            else request_messages
+        )
         payload: dict[str, Any] = {
             "model": self.model,
-            "messages": request_messages,
+            "messages": payload_messages,
             "max_tokens": cfg.max_tokens_think if use_thinking else (32 if compact else cfg.max_tokens_act),
             "temperature": 0.3 if revisits >= 2 else 0.0,
             "logprobs": True,
@@ -409,6 +419,10 @@ class VLLMBackend:
                 payload["structured_outputs"] = {"regex": COMPACT_ACTION_REGEX}
         else:
             payload["tools"] = [COMPUTER_USE_TOOL]
+            if use_xml_jump:
+                payload["continue_final_message"] = True
+                payload["add_generation_prompt"] = False
+                payload["stop"] = ["</function>"]
 
         req_t0 = time.perf_counter()
         first_tok_at: float | None = None
@@ -420,9 +434,9 @@ class VLLMBackend:
         completion_tokens = 0
         cached_tokens = 0
 
-        with self._client.stream("POST", "/v1/chat/completions", json=payload) as resp:
+        async with self._client.stream("POST", "/v1/chat/completions", json=payload) as resp:
             resp.raise_for_status()
-            for line in resp.iter_lines():
+            async for line in resp.aiter_lines():
                 if not line or not line.startswith("data:"):
                     continue
                 raw = line[5:].strip()
@@ -530,15 +544,16 @@ class VLLMBackend:
             except json.JSONDecodeError as exc:
                 raw_error = f"invalid_tool_json:{exc}"
         if parsed_args is None:
-            parsed_args = parse_xml_tool_call(content)
+            xml_source = f"{XML_TOOL_PREFILL}{content}\n</function>\n</tool_call>" if use_xml_jump else content
+            parsed_args = parse_xml_tool_call(xml_source)
         if parsed_args is None and not raw_error:
             raw_error = f"missing_tool_call:{content[:120]}"
 
         if not cfg.stateless_single_frame:
-            if parsed_args is not None and tool_accum:
+            if parsed_args is not None:
                 assistant_msg = {
                     "role": "assistant",
-                    "content": content,
+                    "content": "",
                     "tool_calls": [
                         {
                             "id": tool_call_id,
@@ -585,7 +600,10 @@ class MockTargetBackend:
     def close_session(self, session_id: str) -> None:
         pass
 
-    def step(
+    async def close(self) -> None:
+        pass
+
+    async def step(
         self,
         session_id: str,
         canvas_rgb: np.ndarray,

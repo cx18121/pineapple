@@ -50,8 +50,7 @@ class PineappleServer:
                 if item is None:
                     continue
                 frame_rgb, frame_id, force_think = item
-                result = await asyncio.to_thread(
-                    self.backend.step,
+                result = await self.backend.step(
                     session_id,
                     frame_rgb,
                     frame_id,
@@ -112,16 +111,19 @@ class PineappleServer:
 
 async def run_server(host: str, port: int, backend: SessionBackend) -> None:
     srv = PineappleServer(backend)
-    async with websockets.serve(
-        srv.handle_client,
-        host,
-        port,
-        max_size=32 * 1024 * 1024,
-        ping_interval=30,
-        ping_timeout=60,
-    ):
-        print(f"PINEAPPLE_SERVER_READY ws://{host}:{port}", flush=True)
-        await asyncio.Future()
+    try:
+        async with websockets.serve(
+            srv.handle_client,
+            host,
+            port,
+            max_size=32 * 1024 * 1024,
+            ping_interval=30,
+            ping_timeout=60,
+        ):
+            print(f"PINEAPPLE_SERVER_READY ws://{host}:{port}", flush=True)
+            await asyncio.Future()
+    finally:
+        await backend.close()
 
 
 def main() -> None:
