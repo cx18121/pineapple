@@ -183,30 +183,41 @@ def apply_tile_delta(canvas_rgb: np.ndarray, packet: TileDeltaPacket) -> np.ndar
     return canvas_rgb
 
 
-def compute_dhash64(rgb: np.ndarray) -> int:
-    gray = np.asarray(Image.fromarray(rgb).convert("L").resize((9, 8), Image.Resampling.BILINEAR), dtype=np.int16)
-    bits = (gray[:, 1:] > gray[:, :-1]).reshape(-1)
-    value = 0
-    for bit in bits:
-        value = (value << 1) | int(bit)
-    return value
-
-
-def hamming64(a: int, b: int) -> int:
-    return (a ^ b).bit_count()
+def tile_luma_grid(rgb: np.ndarray, tile_size: int = 32) -> np.ndarray:
+    h, w, _ = rgb.shape
+    ch, cw = (h // tile_size) * tile_size, (w // tile_size) * tile_size
+    luma = 0.299 * rgb[:ch, :cw, 0] + 0.587 * rgb[:ch, :cw, 1] + 0.114 * rgb[:ch, :cw, 2]
+    return luma.reshape(ch // tile_size, tile_size, cw // tile_size, tile_size).mean(axis=(1, 3)).astype(np.float32)
 
 
 class VisualStateTracker:
-    def __init__(self, max_hamming: int = 4, window: int = 16) -> None:
-        self.max_hamming = max_hamming
+    def __init__(
+        self,
+        tile_size: int = 32,
+        tile_delta_threshold: float = 6.0,
+        max_changed_frac: float = 0.004,
+        max_peak_delta: float = 15.0,
+        window: int = 16,
+    ) -> None:
+        self.tile_size = tile_size
+        self.tile_delta_threshold = tile_delta_threshold
+        self.max_changed_frac = max_changed_frac
+        self.max_peak_delta = max_peak_delta
         self.window = window
-        self.history: list[int] = []
+        self.history: list[np.ndarray] = []
 
-    def observe(self, rgb: np.ndarray) -> tuple[int, int]:
-        h = compute_dhash64(rgb)
-        revisits = sum(1 for prev in self.history[-self.window:] if hamming64(h, prev) <= self.max_hamming)
-        self.history.append(h)
-        return h, revisits
+    def _same_state(self, a: np.ndarray, b: np.ndarray) -> bool:
+        if a.shape != b.shape:
+            return False
+        diff = np.abs(a - b)
+        changed_frac = float((diff >= self.tile_delta_threshold).mean())
+        return changed_frac <= self.max_changed_frac and float(diff.max()) < self.max_peak_delta
+
+    def observe(self, rgb: np.ndarray) -> int:
+        grid = tile_luma_grid(rgb, tile_size=self.tile_size)
+        revisits = sum(1 for prev in self.history[-self.window:] if self._same_state(grid, prev))
+        self.history.append(grid)
+        return revisits
 
 
 def decode_full_frame(packet: FullFramePacket) -> np.ndarray:

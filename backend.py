@@ -267,7 +267,14 @@ class _VLLMSession:
 def token_entropy_stats(logprob_items: list[dict[str, Any]]) -> tuple[float, float]:
     entropies: list[float] = []
     top1_probs: list[float] = []
+    prev_was_digit = False
     for item in logprob_items:
+        tok = str(item.get("token", ""))
+        is_digit = tok.isdigit()
+        skip = is_digit and prev_was_digit
+        prev_was_digit = is_digit
+        if skip:
+            continue
         top = item.get("top_logprobs") or []
         if not top:
             continue
@@ -323,7 +330,7 @@ class VLLMBackend:
         sess = self._sessions[session_id]
         cfg = sess.config
         compact = cfg.action_format == "compact"
-        _, revisits = sess.state_tracker.observe(canvas_rgb)
+        revisits = sess.state_tracker.observe(canvas_rgb)
 
         escalation_reason = ""
         if revisits >= 1 and not cfg.stateless_single_frame:
