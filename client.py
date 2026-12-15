@@ -499,7 +499,8 @@ async def run_turnbased_baseline(args: argparse.Namespace, target_url: str, inst
             height=args.height,
             instruction=instruction,
             thinking=args.thinking,
-            stateless_single_frame=args.task == "moving_target",
+            stateless_single_frame=args.stateless or args.task == "moving_target",
+            action_format=args.action_format,
         ),
     )
     try:
