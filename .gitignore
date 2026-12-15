@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+traces/
+reports/
+runs/
+artifacts/
+*.nsys-rep
+*.qdrep
+.DS_Store
+.mac_helper

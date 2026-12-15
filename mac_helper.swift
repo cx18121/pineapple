@@ -1,0 +1,318 @@
+import ApplicationServices
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Foundation
+import ScreenCaptureKit
+
+final class FrameStore: NSObject, SCStreamOutput, @unchecked Sendable {
+    private let lock = NSLock()
+    private var latestBGRA = Data()
+    private var width: Int = 0
+    private var height: Int = 0
+    private var seq: UInt32 = 0
+    private let readySem = DispatchSemaphore(value: 0)
+    private var signaled = false
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+
+        let w = CVPixelBufferGetWidth(pixelBuffer)
+        let h = CVPixelBufferGetHeight(pixelBuffer)
+        let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let rowBytes = w * 4
+        var packed = Data(count: rowBytes * h)
+        packed.withUnsafeMutableBytes { dstRaw in
+            guard let dst = dstRaw.baseAddress else { return }
+            if bpr == rowBytes {
+                memcpy(dst, base, rowBytes * h)
+            } else {
+                for row in 0..<h {
+                    memcpy(dst.advanced(by: row * rowBytes), base.advanced(by: row * bpr), rowBytes)
+                }
+            }
+        }
+
+        lock.lock()
+        latestBGRA = packed
+        width = w
+        height = h
+        seq &+= 1
+        let shouldSignal = !signaled
+        signaled = true
+        lock.unlock()
+        if shouldSignal { readySem.signal() }
+    }
+
+    func waitFirstFrame(timeoutSec: Double) -> Bool {
+        return readySem.wait(timeout: .now() + timeoutSec) == .success
+    }
+
+    func snapshot() -> (Int, Int, UInt32, Data) {
+        lock.lock()
+        let out = (width, height, seq, latestBGRA)
+        lock.unlock()
+        return out
+    }
+}
+
+func writeAll(_ fd: Int32, _ data: Data) {
+    data.withUnsafeBytes { raw in
+        guard let ptr = raw.baseAddress else { return }
+        var sent = 0
+        while sent < data.count {
+            let n = write(fd, ptr.advanced(by: sent), data.count - sent)
+            if n <= 0 { break }
+            sent += n
+        }
+    }
+}
+
+func writeLine(_ text: String) {
+    if let data = (text + "\n").data(using: .utf8) {
+        writeAll(STDOUT_FILENO, data)
+    }
+}
+
+func currentMousePos() -> CGPoint {
+    return CGEvent(source: nil)?.location ?? .zero
+}
+
+let eventSource = CGEventSource(stateID: .privateState)
+
+func postMouseClick(x: Double, y: Double, button: CGMouseButton, clickCount: Int64) {
+    let pt = CGPoint(x: x, y: y)
+    let downType: CGEventType = (button == .right) ? .rightMouseDown : .leftMouseDown
+    let upType: CGEventType = (button == .right) ? .rightMouseUp : .leftMouseUp
+    if let move = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        move.flags = []
+        move.post(tap: .cghidEventTap)
+    }
+    for c in 1...clickCount {
+        if let down = CGEvent(mouseEventSource: eventSource, mouseType: downType, mouseCursorPosition: pt, mouseButton: button) {
+            down.flags = []
+            down.setIntegerValueField(.mouseEventClickState, value: c)
+            down.post(tap: .cghidEventTap)
+        }
+        if let up = CGEvent(mouseEventSource: eventSource, mouseType: upType, mouseCursorPosition: pt, mouseButton: button) {
+            up.flags = []
+            up.setIntegerValueField(.mouseEventClickState, value: c)
+            up.post(tap: .cghidEventTap)
+        }
+    }
+}
+
+func postScroll(x: Double, y: Double, dy: Int32) {
+    let pt = CGPoint(x: x, y: y)
+    if let move = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+        move.flags = []
+        move.post(tap: .cghidEventTap)
+    }
+    if let ev = CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 1, wheel1: -dy, wheel2: 0, wheel3: 0) {
+        ev.flags = []
+        ev.post(tap: .cghidEventTap)
+    }
+}
+
+let asciiKeyMap: [Character: (CGKeyCode, Bool)] = [
+    "a": (0, false), "b": (11, false), "c": (8, false), "d": (2, false), "e": (14, false),
+    "f": (3, false), "g": (5, false), "h": (4, false), "i": (34, false), "j": (38, false),
+    "k": (40, false), "l": (37, false), "m": (46, false), "n": (45, false), "o": (31, false),
+    "p": (35, false), "q": (12, false), "r": (15, false), "s": (1, false), "t": (17, false),
+    "u": (32, false), "v": (9, false), "w": (13, false), "x": (7, false), "y": (16, false),
+    "z": (6, false),
+    "0": (29, false), "1": (18, false), "2": (19, false), "3": (20, false), "4": (21, false),
+    "5": (23, false), "6": (22, false), "7": (26, false), "8": (28, false), "9": (25, false),
+    " ": (49, false), "-": (27, false), "=": (24, false), "[": (33, false), "]": (30, false),
+    "\\": (42, false), ";": (41, false), "'": (39, false), ",": (43, false), ".": (47, false),
+    "/": (44, false), "`": (50, false),
+    "!": (18, true), "@": (19, true), "#": (20, true), "$": (21, true), "%": (23, true),
+    "^": (22, true), "&": (26, true), "*": (28, true), "(": (25, true), ")": (29, true),
+    "_": (27, true), "+": (24, true), "{": (33, true), "}": (30, true), "|": (42, true),
+    ":": (41, true), "\"": (39, true), "<": (43, true), ">": (47, true), "?": (44, true),
+    "~": (50, true)
+]
+
+let specialKeyMap: [String: CGKeyCode] = [
+    "return": 36, "enter": 36, "tab": 48, "space": 49, "backspace": 51, "delete": 51,
+    "escape": 53, "esc": 53, "left": 123, "right": 124, "down": 125, "up": 126,
+    "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+    "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97,
+    "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111
+]
+
+func postKey(_ code: CGKeyCode, flags: CGEventFlags = []) {
+    if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: true),
+       let up = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: false) {
+        down.flags = flags
+        up.flags = flags
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+    }
+}
+
+func postText(_ text: String) {
+    for ch in text {
+        if ch == "\n" || ch == "\r" {
+            postKey(36)
+            usleep(4_000)
+            continue
+        }
+        let lower = Character(String(ch).lowercased())
+        let isUpper = String(ch) != String(lower)
+        if let (code, baseShift) = asciiKeyMap[ch] ?? (isUpper ? asciiKeyMap[lower].map { ($0.0, true) } : nil) {
+            postKey(code, flags: baseShift ? .maskShift : [])
+        } else {
+            var u = Array(String(ch).utf16)
+            if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true),
+               let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) {
+                down.flags = []
+                up.flags = []
+                down.keyboardSetUnicodeString(stringLength: u.count, unicodeString: &u)
+                up.keyboardSetUnicodeString(stringLength: u.count, unicodeString: &u)
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
+        }
+        usleep(4_000)
+    }
+}
+
+func postKeyCombo(_ combo: String) {
+    let parts = combo.lowercased().split(separator: "+").map(String.init)
+    guard let keyName = parts.last else { return }
+    let code: CGKeyCode
+    if let special = specialKeyMap[keyName] {
+        code = special
+    } else if keyName.count == 1, let ch = keyName.first, let mapped = asciiKeyMap[ch] {
+        code = mapped.0
+    } else {
+        return
+    }
+    var flags: CGEventFlags = []
+    for p in parts.dropLast() {
+        switch p {
+        case "cmd", "command", "super", "meta": flags.insert(.maskCommand)
+        case "ctrl", "control": flags.insert(.maskControl)
+        case "alt", "option", "opt": flags.insert(.maskAlternate)
+        case "shift": flags.insert(.maskShift)
+        default: break
+        }
+    }
+    postKey(code, flags: flags)
+}
+
+let reqW = CommandLine.arguments.count > 1 ? (Int(CommandLine.arguments[1]) ?? 1280) : 1280
+let reqH = CommandLine.arguments.count > 2 ? (Int(CommandLine.arguments[2]) ?? 832) : 832
+
+let mainId = CGMainDisplayID()
+let bounds = CGDisplayBounds(mainId)
+let screenOk = CGPreflightScreenCaptureAccess()
+let axOk = AXIsProcessTrusted()
+
+let store = FrameStore()
+var activeStream: SCStream? = nil
+let setupGroup = DispatchGroup()
+var setupError: String? = nil
+
+if screenOk {
+    setupGroup.enter()
+    Task {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first(where: { $0.displayID == mainId }) ?? content.displays.first else {
+                setupError = "No display found"
+                setupGroup.leave()
+                return
+            }
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let cfg = SCStreamConfiguration()
+            cfg.width = reqW
+            cfg.height = reqH
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA
+            cfg.showsCursor = true
+            cfg.capturesAudio = false
+            cfg.queueDepth = 3
+            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 30)
+
+            let stream = SCStream(filter: filter, configuration: cfg, delegate: nil)
+            let q = DispatchQueue(label: "pineapple.scstream", qos: .userInteractive)
+            try stream.addStreamOutput(store, type: .screen, sampleHandlerQueue: q)
+            try await stream.startCapture()
+            activeStream = stream
+        } catch {
+            setupError = "\(error)"
+        }
+        setupGroup.leave()
+    }
+    setupGroup.wait()
+    if setupError == nil {
+        _ = store.waitFirstFrame(timeoutSec: 3.0)
+    }
+}
+
+while let line = readLine() {
+    let parts = line.split(separator: " ", maxSplits: 4).map(String.init)
+    guard let cmd = parts.first else { continue }
+    switch cmd {
+    case "INFO":
+        let snap = store.snapshot()
+        let errJson = setupError.map { "\"\($0.replacingOccurrences(of: "\"", with: "'"))\"" } ?? "null"
+        writeLine("{\"cap_w\":\(snap.0),\"cap_h\":\(snap.1),\"logical_w\":\(Int(bounds.width)),\"logical_h\":\(Int(bounds.height)),\"screen_ok\":\(screenOk),\"ax_ok\":\(axOk),\"error\":\(errJson)}")
+    case "FRAME":
+        let (w, h, seq, data) = store.snapshot()
+        var hdr = Data(capacity: 16)
+        let vals: [UInt32] = [UInt32(w).bigEndian, UInt32(h).bigEndian, seq.bigEndian, UInt32(data.count).bigEndian]
+        vals.withUnsafeBytes { hdr.append(contentsOf: $0) }
+        writeAll(STDOUT_FILENO, hdr)
+        writeAll(STDOUT_FILENO, data)
+    case "MOUSE_POS":
+        let pt = currentMousePos()
+        writeLine("{\"x\":\(Int(pt.x)),\"y\":\(Int(pt.y))}")
+    case "CLICK":
+        if parts.count >= 3, let x = Double(parts[1]), let y = Double(parts[2]) {
+            postMouseClick(x: x, y: y, button: .left, clickCount: 1)
+        }
+        writeLine("OK")
+    case "DOUBLE_CLICK":
+        if parts.count >= 3, let x = Double(parts[1]), let y = Double(parts[2]) {
+            postMouseClick(x: x, y: y, button: .left, clickCount: 2)
+        }
+        writeLine("OK")
+    case "RIGHT_CLICK":
+        if parts.count >= 3, let x = Double(parts[1]), let y = Double(parts[2]) {
+            postMouseClick(x: x, y: y, button: .right, clickCount: 1)
+        }
+        writeLine("OK")
+    case "TYPE":
+        if parts.count >= 4, let x = Double(parts[1]), let y = Double(parts[2]),
+           let raw = Data(base64Encoded: parts[3]), let txt = String(data: raw, encoding: .utf8) {
+            postMouseClick(x: x, y: y, button: .left, clickCount: 1)
+            usleep(30_000)
+            postText(txt)
+        }
+        writeLine("OK")
+    case "TYPE_RAW":
+        if parts.count >= 2, let raw = Data(base64Encoded: parts[1]), let txt = String(data: raw, encoding: .utf8) {
+            postText(txt)
+        }
+        writeLine("OK")
+    case "KEY":
+        if parts.count >= 2 {
+            postKeyCombo(parts[1])
+        }
+        writeLine("OK")
+    case "SCROLL":
+        if parts.count >= 4, let x = Double(parts[1]), let y = Double(parts[2]), let dy = Int32(parts[3]) {
+            postScroll(x: x, y: y, dy: dy)
+        }
+        writeLine("OK")
+    case "QUIT":
+        exit(0)
+    default:
+        writeLine("ERR")
+    }
+}

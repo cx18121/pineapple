@@ -1,0 +1,602 @@
+from __future__ import annotations
+
+import base64
+from dataclasses import asdict, dataclass, field, replace
+from io import BytesIO
+import json
+import math
+import re
+import time
+from typing import Any, Protocol
+
+import httpx
+import numpy as np
+from PIL import Image
+
+from protocol import VisualStateTracker
+
+
+COMPUTER_USE_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "computer_use",
+        "description": "Control the screen with mouse and keyboard on a 0..1000 normalized coordinate grid.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "left_click",
+                        "double_click",
+                        "right_click",
+                        "type",
+                        "key",
+                        "scroll",
+                        "wait",
+                        "terminate",
+                    ],
+                },
+                "coordinate": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2,
+                },
+                "text": {"type": "string"},
+                "keys": {"type": "array", "items": {"type": "string"}},
+                "pixels": {"type": "number"},
+                "status": {"type": "string", "enum": ["success", "failure"]},
+            },
+            "required": ["action"],
+        },
+    },
+}
+
+COMPACT_ACTION_REGEX = (
+    r"(click\(\d{1,4},\d{1,4}\)"
+    r"|double_click\(\d{1,4},\d{1,4}\)"
+    r"|right_click\(\d{1,4},\d{1,4}\)"
+    r"|type\(\d{1,4},\d{1,4},\"[^\"\\]{1,200}\"\)"
+    r"|key\([A-Za-z0-9_+\-]{1,32}\)"
+    r"|scroll\(\d{1,4},\d{1,4},-?\d{1,4}\)"
+    r"|wait\(\)"
+    r"|done\(\))"
+)
+
+FLOAT_ROUND_SPEC = {
+    "server_ms": 2,
+    "ttft_ms": 2,
+    "decode_ms": 2,
+    "action_entropy": 4,
+    "min_top1_prob": 4,
+}
+
+
+def build_system_prompt(action_format: str, os_hint: str) -> str:
+    env_label = "macOS desktop" if os_hint == "macos" else "web browser viewport"
+    core = (
+        f"Environment: live {env_label}. Coordinates use a 0..1000 normalized grid (x=0 left, x=1000 right, y=0 top, y=1000 bottom).\n"
+        "Operating principles:\n"
+        "1. Ground every action in what is visibly present on the current screen. Never guess coordinates for unseen elements; if the target app, window, or page is not visible, switch to or launch it first using visible OS controls or native keyboard shortcuts.\n"
+        "2. Verify visual progress after every step. If a prior action had no visible effect or misfired, never repeat it unchanged; diagnose what happened from the current screen and switch strategy.\n"
+        "3. Aim clicks at the geometric center of the target control, favor direct actions over extra clicks, and terminate immediately once the goal is visibly complete."
+    )
+    if action_format == "compact":
+        return (
+            f"{core}\n"
+            "Output ONLY one compact action with no surrounding text:\n"
+            "click(x,y) | double_click(x,y) | right_click(x,y) | type(x,y,\"text\") | key(Name) | scroll(x,y,dy) | wait() | done()"
+        )
+    return f"{core}\nEmit exactly one computer_use tool call per turn."
+
+
+@dataclass(frozen=True)
+class SessionConfig:
+    width: int
+    height: int
+    instruction: str
+    thinking: bool = False
+    stateless_single_frame: bool = False
+    action_format: str = "tool"
+    os_hint: str = "browser"
+    fold_threshold: int = 16
+    fold_chunk: int = 10
+    max_tokens_act: int = 96
+    max_tokens_think: int = 512
+
+
+@dataclass(frozen=True)
+class ActionResult:
+    frame_id: int
+    action: str
+    x: int = 0
+    y: int = 0
+    norm_x: int = 0
+    norm_y: int = 0
+    text: str = ""
+    key: str = ""
+    scroll_dy: int = 0
+    done: bool = False
+    status: str = ""
+    server_ms: float = 0.0
+    ttft_ms: float = 0.0
+    decode_ms: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cached_tokens: int = 0
+    thinking_used: bool = False
+    escalation_reason: str = ""
+    revisit_count: int = 0
+    action_entropy: float = 0.0
+    min_top1_prob: float = 1.0
+    prompt_text: str = ""
+    reasoning: str = ""
+    raw_output: str = ""
+    raw_error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        for key, digits in FLOAT_ROUND_SPEC.items():
+            data[key] = round(float(data[key]), digits)
+        return data
+
+
+class SessionBackend(Protocol):
+    def open_session(self, session_id: str, config: SessionConfig) -> None: ...
+    def step(
+        self,
+        session_id: str,
+        canvas_rgb: np.ndarray,
+        frame_id: int,
+        force_thinking: bool = False,
+    ) -> ActionResult: ...
+    def close_session(self, session_id: str) -> None: ...
+
+
+def encode_jpeg_data_url(rgb: np.ndarray, quality: int = 90) -> str:
+    buf = BytesIO()
+    Image.fromarray(rgb).save(buf, format="JPEG", quality=quality)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}"
+
+
+def norm_to_px(nx: float, ny: float, width: int, height: int) -> tuple[int, int, int, int]:
+    cx = max(0.0, min(1000.0, nx))
+    cy = max(0.0, min(1000.0, ny))
+    return int(round((cx / 1000.0) * width)), int(round((cy / 1000.0) * height)), int(round(cx)), int(round(cy))
+
+
+def parse_xml_tool_call(text: str) -> dict[str, Any] | None:
+    fn_match = re.search(r"<function=computer_use>(.*?)</function>", text, re.DOTALL)
+    if not fn_match:
+        return None
+    body = fn_match.group(1)
+    args: dict[str, Any] = {}
+    for pm in re.finditer(r"<parameter=([^>]+)>(.*?)</parameter>", body, re.DOTALL):
+        key = pm.group(1).strip()
+        raw_val = pm.group(2).strip()
+        try:
+            args[key] = json.loads(raw_val)
+        except json.JSONDecodeError:
+            args[key] = raw_val
+    return args if "action" in args else None
+
+
+def parse_compact_action(text: str, width: int, height: int, frame_id: int) -> ActionResult | None:
+    s = text.strip()
+    m = re.search(r"\b(click|double_click|right_click)\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\)", s)
+    if m:
+        verb = "left_click" if m.group(1) == "click" else m.group(1)
+        px, py, nx, ny = norm_to_px(float(m.group(2)), float(m.group(3)), width, height)
+        return ActionResult(frame_id=frame_id, action=verb, x=px, y=py, norm_x=nx, norm_y=ny)
+    m = re.search(r'\btype\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*"([^"]*)"\s*\)', s)
+    if m:
+        px, py, nx, ny = norm_to_px(float(m.group(1)), float(m.group(2)), width, height)
+        return ActionResult(frame_id=frame_id, action="type_at", x=px, y=py, norm_x=nx, norm_y=ny, text=m.group(3))
+    m = re.search(r"\bkey\(\s*([A-Za-z0-9_+\-]+)\s*\)", s)
+    if m:
+        return ActionResult(frame_id=frame_id, action="key", key=m.group(1))
+    m = re.search(r"\bscroll\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(-?\d{1,4})\s*\)", s)
+    if m:
+        px, py, nx, ny = norm_to_px(float(m.group(1)), float(m.group(2)), width, height)
+        return ActionResult(frame_id=frame_id, action="scroll", x=px, y=py, norm_x=nx, norm_y=ny, scroll_dy=int(m.group(3)))
+    if re.search(r"\bwait\(\s*\)", s):
+        return ActionResult(frame_id=frame_id, action="wait")
+    if re.search(r"\bdone\(\s*\)", s):
+        return ActionResult(frame_id=frame_id, action="terminate", done=True, status="success")
+    return None
+
+
+def parse_action_args(
+    args: dict[str, Any],
+    width: int,
+    height: int,
+    frame_id: int,
+) -> ActionResult:
+    act = str(args.get("action", "wait"))
+    coord = args.get("coordinate")
+    px_x, px_y, nx, ny = 0, 0, 0, 0
+    if isinstance(coord, list) and len(coord) == 2:
+        px_x, px_y, nx, ny = norm_to_px(float(coord[0]), float(coord[1]), width, height)
+    text = str(args.get("text") or "")
+    keys = args.get("keys")
+    key = "+".join(str(k) for k in keys) if isinstance(keys, list) else str(keys or "")
+    scroll_dy = int(round(float(args.get("pixels") or 0)))
+    done = act == "terminate"
+    status = str(args.get("status") or ("success" if done else ""))
+    return ActionResult(
+        frame_id=frame_id,
+        action=act,
+        x=px_x,
+        y=px_y,
+        norm_x=nx,
+        norm_y=ny,
+        text=text,
+        key=key,
+        scroll_dy=scroll_dy,
+        done=done,
+        status=status,
+    )
+
+
+def fold_old_screenshots(messages: list[dict[str, Any]], fold_threshold: int, fold_chunk: int) -> None:
+    image_slots: list[tuple[int, int]] = []
+    for m_idx, msg in enumerate(messages):
+        content = msg.get("content")
+        if msg.get("role") == "user" and isinstance(content, list):
+            for p_idx, part in enumerate(content):
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    image_slots.append((m_idx, p_idx))
+    if len(image_slots) <= fold_threshold:
+        return
+    for m_idx, p_idx in image_slots[:fold_chunk]:
+        messages[m_idx]["content"][p_idx] = {"type": "text", "text": "[Image omitted]"}
+
+
+@dataclass
+class _VLLMSession:
+    config: SessionConfig
+    sys_prompt: str
+    messages: list[dict[str, Any]] = field(default_factory=list)
+    state_tracker: VisualStateTracker = field(default_factory=VisualStateTracker)
+    step_count: int = 0
+    last_entropy: float = 0.0
+
+
+def token_entropy_stats(logprob_items: list[dict[str, Any]]) -> tuple[float, float]:
+    entropies: list[float] = []
+    top1_probs: list[float] = []
+    for item in logprob_items:
+        top = item.get("top_logprobs") or []
+        if not top:
+            continue
+        probs = [math.exp(float(t["logprob"])) for t in top if "logprob" in t]
+        if not probs:
+            continue
+        top1_probs.append(max(probs))
+        rem = max(0.0, 1.0 - sum(probs))
+        h = -sum(p * math.log(max(p, 1e-12)) for p in probs)
+        if rem > 1e-6:
+            h -= rem * math.log(rem)
+        entropies.append(h)
+    if not entropies:
+        return 0.0, 1.0
+    return float(max(entropies)), float(min(top1_probs))
+
+
+class VLLMBackend:
+    def __init__(self, base_url: str, model: str, jpeg_quality: int = 90) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.jpeg_quality = jpeg_quality
+        self._sessions: dict[str, _VLLMSession] = {}
+        self._client = httpx.Client(
+            base_url=self.base_url,
+            headers={"Authorization": "Bearer EMPTY"},
+            timeout=120.0,
+            limits=httpx.Limits(max_connections=128, max_keepalive_connections=64),
+        )
+
+    def close(self) -> None:
+        self._client.close()
+
+    def open_session(self, session_id: str, config: SessionConfig) -> None:
+        sys_prompt = build_system_prompt(config.action_format, config.os_hint)
+        self._sessions[session_id] = _VLLMSession(
+            config=config,
+            sys_prompt=sys_prompt,
+            messages=[{"role": "system", "content": sys_prompt}],
+        )
+
+    def close_session(self, session_id: str) -> None:
+        self._sessions.pop(session_id, None)
+
+    def step(
+        self,
+        session_id: str,
+        canvas_rgb: np.ndarray,
+        frame_id: int,
+        force_thinking: bool = False,
+    ) -> ActionResult:
+        t_start = time.perf_counter()
+        sess = self._sessions[session_id]
+        cfg = sess.config
+        compact = cfg.action_format == "compact"
+        _, revisits = sess.state_tracker.observe(canvas_rgb)
+
+        escalation_reason = ""
+        if revisits >= 1 and not cfg.stateless_single_frame:
+            escalation_reason = f"state_revisit:{revisits}"
+        elif sess.last_entropy >= 0.85 and not cfg.stateless_single_frame:
+            escalation_reason = f"high_entropy:{sess.last_entropy:.2f}"
+        elif force_thinking:
+            escalation_reason = "transition"
+        elif sess.step_count == 0 and not cfg.stateless_single_frame and cfg.os_hint == "macos":
+            escalation_reason = "initial_plan"
+
+        use_thinking = cfg.thinking or bool(escalation_reason)
+        img_url = encode_jpeg_data_url(canvas_rgb, quality=self.jpeg_quality)
+
+        if cfg.stateless_single_frame:
+            user_suffix = "Emit one compact action." if compact else "Emit one computer_use call."
+            prompt_text = f"Task: {cfg.instruction}\n{user_suffix}"
+            request_messages: list[dict[str, Any]] = [
+                {"role": "system", "content": sess.sys_prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": img_url}},
+                        {"type": "text", "text": prompt_text},
+                    ],
+                },
+            ]
+        else:
+            fold_old_screenshots(sess.messages, cfg.fold_threshold, cfg.fold_chunk)
+            if sess.step_count == 0:
+                prompt_text = f"Task: {cfg.instruction}"
+            elif revisits >= 1:
+                prompt_text = (
+                    f"Visual state revisited ({revisits} prior matches): recent actions produced no net forward progress. "
+                    "Diagnose why from the current screen and switch to a different strategy."
+                )
+            else:
+                prompt_text = "Next action." if compact else "Current screen. Emit the next computer_use call."
+            sess.messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": img_url}},
+                        {"type": "text", "text": prompt_text},
+                    ],
+                }
+            )
+            request_messages = sess.messages
+
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": request_messages,
+            "max_tokens": cfg.max_tokens_think if use_thinking else (32 if compact else cfg.max_tokens_act),
+            "temperature": 0.3 if revisits >= 2 else 0.0,
+            "logprobs": True,
+            "top_logprobs": 5,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "chat_template_kwargs": {
+                "enable_thinking": use_thinking,
+                "preserve_thinking": True,
+            },
+        }
+        if compact:
+            if not use_thinking:
+                payload["structured_outputs"] = {"regex": COMPACT_ACTION_REGEX}
+        else:
+            payload["tools"] = [COMPUTER_USE_TOOL]
+
+        req_t0 = time.perf_counter()
+        first_tok_at: float | None = None
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_accum: dict[int, dict[str, Any]] = {}
+        logprob_items: list[dict[str, Any]] = []
+        prompt_tokens = 0
+        completion_tokens = 0
+        cached_tokens = 0
+
+        with self._client.stream("POST", "/v1/chat/completions", json=payload) as resp:
+            resp.raise_for_status()
+            for line in resp.iter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if raw == "[DONE]":
+                    break
+                chunk = json.loads(raw)
+                if "error" in chunk:
+                    raise RuntimeError(f"Backend stream error: {chunk['error']}")
+                usage = chunk.get("usage")
+                if usage:
+                    prompt_tokens = int(usage.get("prompt_tokens", 0))
+                    completion_tokens = int(usage.get("completion_tokens", 0))
+                    details = usage.get("prompt_tokens_details") or {}
+                    cached_tokens = int(details.get("cached_tokens", 0))
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                lp = (choices[0].get("logprobs") or {}).get("content") or []
+                if lp:
+                    logprob_items.extend(lp)
+                delta = choices[0].get("delta") or {}
+                txt = delta.get("content") or ""
+                reas = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                tcs = delta.get("tool_calls") or []
+                if (txt or reas or tcs) and first_tok_at is None:
+                    first_tok_at = time.perf_counter()
+                if txt:
+                    content_parts.append(txt)
+                if reas:
+                    reasoning_parts.append(reas)
+                for tc in tcs:
+                    idx = int(tc.get("index", 0))
+                    entry = tool_accum.setdefault(idx, {"id": f"call_{idx}", "name": "", "args": []})
+                    if tc.get("id"):
+                        entry["id"] = str(tc["id"])
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        entry["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        entry["args"].append(str(fn["arguments"]))
+
+        t_end = time.perf_counter()
+        ttft_ms = ((first_tok_at - req_t0) * 1000.0) if first_tok_at is not None else ((t_end - req_t0) * 1000.0)
+        decode_ms = max(0.0, (t_end - req_t0) * 1000.0 - ttft_ms)
+        server_ms = (t_end - t_start) * 1000.0
+
+        action_entropy, min_top1_prob = token_entropy_stats(logprob_items)
+        sess.last_entropy = 0.0 if use_thinking else action_entropy
+
+        content = "".join(content_parts).strip()
+        reasoning = "".join(reasoning_parts).strip()
+        telemetry: dict[str, Any] = {
+            "server_ms": server_ms,
+            "ttft_ms": ttft_ms,
+            "decode_ms": decode_ms,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "cached_tokens": cached_tokens,
+            "thinking_used": use_thinking,
+            "escalation_reason": escalation_reason,
+            "revisit_count": revisits,
+            "action_entropy": action_entropy,
+            "min_top1_prob": min_top1_prob,
+            "prompt_text": prompt_text,
+            "reasoning": reasoning,
+        }
+
+        if compact:
+            parsed_compact = parse_compact_action(content, cfg.width, cfg.height, frame_id)
+            if not cfg.stateless_single_frame:
+                assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
+                if reasoning:
+                    assistant_msg["reasoning_content"] = reasoning
+                sess.messages.append(assistant_msg)
+            sess.step_count += 1
+            base = parsed_compact or ActionResult(
+                frame_id=frame_id,
+                action="wait",
+                raw_error=f"unparsed_compact:{content[:120]}",
+            )
+            return replace(base, raw_output=content, **telemetry)
+
+        parsed_args: dict[str, Any] | None = None
+        tool_call_id = f"call_{sess.step_count}"
+        raw_error = ""
+        raw_tool_str = ""
+
+        if tool_accum:
+            first = tool_accum[min(tool_accum)]
+            tool_call_id = first["id"]
+            raw_tool_str = "".join(first["args"])
+            try:
+                candidate = json.loads(raw_tool_str)
+                if isinstance(candidate, dict):
+                    parsed_args = candidate
+            except json.JSONDecodeError as exc:
+                raw_error = f"invalid_tool_json:{exc}"
+        if parsed_args is None:
+            parsed_args = parse_xml_tool_call(content)
+        if parsed_args is None and not raw_error:
+            raw_error = f"missing_tool_call:{content[:120]}"
+
+        if not cfg.stateless_single_frame:
+            if parsed_args is not None and tool_accum:
+                assistant_msg = {
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": [
+                        {
+                            "id": tool_call_id,
+                            "type": "function",
+                            "function": {
+                                "name": "computer_use",
+                                "arguments": json.dumps(parsed_args, separators=(",", ":")),
+                            },
+                        }
+                    ],
+                }
+                if reasoning:
+                    assistant_msg["reasoning_content"] = reasoning
+                sess.messages.append(assistant_msg)
+                sess.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call_id,
+                        "name": "computer_use",
+                        "content": f"Executed {parsed_args.get('action')}.",
+                    }
+                )
+            else:
+                sess.messages.append({"role": "assistant", "content": content})
+                sess.messages.append(
+                    {
+                        "role": "user",
+                        "content": f"Error: {raw_error or 'emit one valid computer_use tool call'}.",
+                    }
+                )
+
+        sess.step_count += 1
+        base = (
+            parse_action_args(parsed_args, cfg.width, cfg.height, frame_id)
+            if parsed_args is not None
+            else ActionResult(frame_id=frame_id, action="wait", raw_error=raw_error)
+        )
+        return replace(base, raw_output=raw_tool_str or content, **telemetry)
+
+
+class MockTargetBackend:
+    def open_session(self, session_id: str, config: SessionConfig) -> None:
+        pass
+
+    def close_session(self, session_id: str) -> None:
+        pass
+
+    def step(
+        self,
+        session_id: str,
+        canvas_rgb: np.ndarray,
+        frame_id: int,
+        force_thinking: bool = False,
+    ) -> ActionResult:
+        t0 = time.perf_counter()
+        red_mask = (
+            (canvas_rgb[:, :, 0] > 200)
+            & (canvas_rgb[:, :, 1] < 90)
+            & (canvas_rgb[:, :, 2] < 90)
+        )
+        ys, xs = np.nonzero(red_mask)
+        ms = (time.perf_counter() - t0) * 1000.0
+        if len(xs) > 40:
+            return ActionResult(
+                frame_id=frame_id,
+                action="left_click",
+                x=int(np.mean(xs)),
+                y=int(np.mean(ys)),
+                server_ms=ms,
+                ttft_ms=ms,
+                decode_ms=0.0,
+            )
+        green_mask = (
+            (canvas_rgb[:, :, 0] < 60)
+            & (canvas_rgb[:, :, 1] > 170)
+            & (canvas_rgb[:, :, 2] < 120)
+        )
+        if int(green_mask.sum()) > 500:
+            return ActionResult(
+                frame_id=frame_id,
+                action="terminate",
+                done=True,
+                status="success",
+                server_ms=ms,
+                ttft_ms=ms,
+            )
+        return ActionResult(frame_id=frame_id, action="wait", server_ms=ms, ttft_ms=ms)

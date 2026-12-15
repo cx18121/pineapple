@@ -1,0 +1,146 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+from typing import Any
+import uuid
+
+import numpy as np
+import websockets
+
+from backend import MockTargetBackend, SessionBackend, SessionConfig, VLLMBackend
+from protocol import (
+    FullFramePacket,
+    MSG_ACTION,
+    MSG_FULL_FRAME,
+    MSG_INTERRUPT,
+    MSG_OPEN,
+    MSG_READY,
+    MSG_TILE_DELTA,
+    TileDeltaPacket,
+    apply_tile_delta,
+    decode_full_frame,
+    pack_json_msg,
+    unpack_msg,
+)
+
+
+class PineappleServer:
+    def __init__(self, backend: SessionBackend) -> None:
+        self.backend = backend
+
+    async def handle_client(self, ws: Any) -> None:
+        session_id = uuid.uuid4().hex[:12]
+        canvas: np.ndarray | None = None
+        config: SessionConfig | None = None
+        pending: tuple[np.ndarray, int, bool] | None = None
+        pending_event = asyncio.Event()
+        stop_event = asyncio.Event()
+        active_task: asyncio.Task[None] | None = None
+
+        async def worker() -> None:
+            nonlocal pending
+            while not stop_event.is_set():
+                await pending_event.wait()
+                if stop_event.is_set():
+                    break
+                pending_event.clear()
+                item = pending
+                pending = None
+                if item is None:
+                    continue
+                frame_rgb, frame_id, force_think = item
+                result = await asyncio.to_thread(
+                    self.backend.step,
+                    session_id,
+                    frame_rgb,
+                    frame_id,
+                    force_think,
+                )
+                if not stop_event.is_set():
+                    await ws.send(pack_json_msg(MSG_ACTION, result.to_dict()))
+
+        try:
+            async for raw in ws:
+                if not isinstance(raw, (bytes, bytearray)):
+                    continue
+                msg_type, payload = unpack_msg(bytes(raw))
+                if msg_type == MSG_OPEN:
+                    config = SessionConfig(
+                        width=int(payload["width"]),
+                        height=int(payload["height"]),
+                        instruction=str(payload["instruction"]),
+                        thinking=bool(payload.get("thinking", False)),
+                        stateless_single_frame=bool(payload.get("stateless_single_frame", False)),
+                        action_format=str(payload.get("action_format", "tool")),
+                        os_hint=str(payload.get("os_hint", "browser")),
+                        fold_threshold=int(payload.get("fold_threshold", 16)),
+                        fold_chunk=int(payload.get("fold_chunk", 10)),
+                    )
+                    canvas = np.zeros((config.height, config.width, 3), dtype=np.uint8)
+                    self.backend.open_session(session_id, config)
+                    active_task = asyncio.create_task(worker())
+                    await ws.send(pack_json_msg(MSG_READY, {"session_id": session_id}))
+                elif msg_type == MSG_FULL_FRAME:
+                    assert isinstance(payload, FullFramePacket)
+                    assert config is not None
+                    canvas = decode_full_frame(payload)
+                    pending = (canvas.copy(), payload.frame_id, payload.force_thinking)
+                    pending_event.set()
+                elif msg_type == MSG_TILE_DELTA:
+                    assert isinstance(payload, TileDeltaPacket)
+                    assert canvas is not None and config is not None
+                    apply_tile_delta(canvas, payload)
+                    pending = (canvas.copy(), payload.frame_id, payload.force_thinking)
+                    pending_event.set()
+                elif msg_type == MSG_INTERRUPT:
+                    pending = None
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            stop_event.set()
+            pending_event.set()
+            if active_task is not None:
+                active_task.cancel()
+                try:
+                    await active_task
+                except asyncio.CancelledError:
+                    pass
+            if config is not None:
+                self.backend.close_session(session_id)
+
+
+async def run_server(host: str, port: int, backend: SessionBackend) -> None:
+    srv = PineappleServer(backend)
+    async with websockets.serve(
+        srv.handle_client,
+        host,
+        port,
+        max_size=32 * 1024 * 1024,
+        ping_interval=30,
+        ping_timeout=60,
+    ):
+        print(f"PINEAPPLE_SERVER_READY ws://{host}:{port}", flush=True)
+        await asyncio.Future()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--backend", choices=["vllm", "mock"], default="vllm")
+    parser.add_argument("--vllm-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--model", default="Qwen/Qwen3.5-35B-A3B-FP8")
+    args = parser.parse_args()
+
+    backend: SessionBackend
+    if args.backend == "mock":
+        backend = MockTargetBackend()
+    else:
+        backend = VLLMBackend(base_url=args.vllm_url, model=args.model)
+
+    asyncio.run(run_server(args.host, args.port, backend))
+
+
+if __name__ == "__main__":
+    main()

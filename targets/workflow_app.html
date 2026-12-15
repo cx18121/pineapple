@@ -1,0 +1,196 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Pineapple Orders Portal</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 1280px; height: 720px; overflow: hidden;
+    background: #f8fafc; color: #0f172a; font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+  header {
+    height: 58px; background: #0f172a; color: #fff; display: flex; align-items: center;
+    justify-content: space-between; padding: 0 28px; font-weight: 700; font-size: 18px;
+  }
+  main { padding: 28px; }
+  .toolbar { display: flex; gap: 12px; margin-bottom: 22px; align-items: center; }
+  input[type="text"] {
+    width: 360px; height: 42px; padding: 0 14px; font-size: 15px;
+    border: 2px solid #cbd5e1; border-radius: 8px; background: #fff;
+  }
+  button {
+    height: 42px; padding: 0 20px; font-size: 15px; font-weight: 600; border: 0;
+    border-radius: 8px; cursor: pointer;
+  }
+  .primary { background: #2563eb; color: #fff; }
+  .edit-btn { background: #0ea5e9; color: #fff; height: 34px; padding: 0 14px; font-size: 14px; }
+  table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 10px; overflow: hidden; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
+  th, td { text-align: left; padding: 14px 18px; border-bottom: 1px solid #e2e8f0; font-size: 15px; }
+  th { background: #f1f5f9; font-weight: 700; }
+  #spinner {
+    display: none; position: fixed; inset: 58px 0 0 0; background: rgba(248, 250, 252, 0.94);
+    align-items: center; justify-content: center; flex-direction: column; gap: 16px; font-size: 20px; font-weight: 600;
+  }
+  .ring {
+    width: 48px; height: 48px; border: 5px solid #cbd5e1; border-top-color: #2563eb;
+    border-radius: 50%; animation: spin 0.7s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #modal-bg {
+    display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.55);
+    align-items: center; justify-content: center;
+  }
+  #modal {
+    width: 460px; background: #fff; border-radius: 12px; padding: 26px;
+    box-shadow: 0 20px 50px rgba(0,0,0,0.25);
+  }
+  #modal h2 { margin: 0 0 16px 0; font-size: 20px; }
+  .choice-row { display: flex; gap: 10px; margin: 16px 0 22px 0; }
+  .choice { background: #e2e8f0; color: #0f172a; }
+  .choice.active { background: #16a34a; color: #fff; }
+  #banner {
+    display: none; margin-bottom: 16px; padding: 14px 18px; border-radius: 8px;
+    background: #10b981; color: #052e16; font-weight: 700; font-size: 16px;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <div>Acme Operations Console</div>
+    <div id="badge">Orders Portal</div>
+  </header>
+  <main>
+    <div id="banner"></div>
+    <div class="toolbar">
+      <input id="search-input" type="text" placeholder="Search customer name..." />
+      <button id="search-btn" class="primary">Search</button>
+    </div>
+    <table>
+      <thead>
+        <tr><th>Order ID</th><th>Customer</th><th>Amount</th><th>Status</th><th>Action</th></tr>
+      </thead>
+      <tbody id="rows">
+        <tr><td>ORD-101</td><td>Northwind Logistics</td><td>$4,200</td><td>Pending</td><td><button class="edit-btn" data-id="ORD-101">Edit</button></td></tr>
+        <tr><td>ORD-102</td><td>Bluewave Retail</td><td>$9,850</td><td>Pending</td><td><button class="edit-btn" data-id="ORD-102">Edit</button></td></tr>
+        <tr><td>ORD-103</td><td>Summit Hardware</td><td>$1,430</td><td>Approved</td><td><button class="edit-btn" data-id="ORD-103">Edit</button></td></tr>
+      </tbody>
+    </table>
+  </main>
+
+  <div id="spinner">
+    <div class="ring"></div>
+    <div>Loading orders from server...</div>
+  </div>
+
+  <div id="modal-bg">
+    <div id="modal">
+      <h2 id="modal-title">Edit Order</h2>
+      <div>Select new status:</div>
+      <div class="choice-row">
+        <button class="choice" id="st-pending">Pending</button>
+        <button class="choice" id="st-approved">Approved</button>
+        <button class="choice" id="st-flagged">Flagged</button>
+      </div>
+      <button class="primary" id="save-btn">Save Changes</button>
+    </div>
+  </div>
+
+<script>
+  const searchInput = document.getElementById("search-input");
+  const searchBtn = document.getElementById("search-btn");
+  const rowsEl = document.getElementById("rows");
+  const spinner = document.getElementById("spinner");
+  const modalBg = document.getElementById("modal-bg");
+  const modalTitle = document.getElementById("modal-title");
+  const banner = document.getElementById("banner");
+  const choiceBtns = [
+    document.getElementById("st-pending"),
+    document.getElementById("st-approved"),
+    document.getElementById("st-flagged")
+  ];
+
+  let activeId = null;
+  let selectedStatus = "Pending";
+  let spinnerVisible = false;
+  let startTs = performance.now();
+
+  window.__WORKFLOW_STATE__ = {
+    done: false,
+    searched: false,
+    saved_order: null,
+    saved_status: null,
+    spinner_visible: false,
+    elapsed_ms: 0
+  };
+
+  function updateState() {
+    window.__WORKFLOW_STATE__.spinner_visible = spinnerVisible;
+    window.__WORKFLOW_STATE__.elapsed_ms = +(performance.now() - startTs).toFixed(1);
+  }
+
+  function renderRows(items) {
+    rowsEl.innerHTML = items.map(it =>
+      `<tr><td>${it.id}</td><td>${it.customer}</td><td>${it.amount}</td><td>${it.status}</td>` +
+      `<td><button class="edit-btn" data-id="${it.id}" data-customer="${it.customer}">Edit</button></td></tr>`
+    ).join("");
+  }
+
+  async function doSearch() {
+    spinnerVisible = true;
+    spinner.style.display = "flex";
+    updateState();
+    const q = encodeURIComponent(searchInput.value.trim());
+    const resp = await fetch("/api/search?q=" + q);
+    const data = await resp.json();
+    renderRows(data.items);
+    spinnerVisible = false;
+    spinner.style.display = "none";
+    window.__WORKFLOW_STATE__.searched = true;
+    updateState();
+  }
+
+  searchBtn.addEventListener("click", doSearch);
+  searchInput.addEventListener("keydown", (e) => { if (e.key === "Enter") doSearch(); });
+
+  rowsEl.addEventListener("click", (e) => {
+    const btn = e.target.closest(".edit-btn");
+    if (!btn) return;
+    activeId = btn.dataset.id;
+    modalTitle.textContent = "Edit " + activeId + " (" + (btn.dataset.customer || "") + ")";
+    selectedStatus = "Pending";
+    choiceBtns.forEach(b => b.classList.toggle("active", b.textContent === selectedStatus));
+    modalBg.style.display = "flex";
+  });
+
+  choiceBtns.forEach(b => {
+    b.addEventListener("click", () => {
+      selectedStatus = b.textContent;
+      choiceBtns.forEach(x => x.classList.toggle("active", x === b));
+    });
+  });
+
+  document.getElementById("save-btn").addEventListener("click", async () => {
+    modalBg.style.display = "none";
+    spinnerVisible = true;
+    spinner.style.display = "flex";
+    updateState();
+    const resp = await fetch("/api/save", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({id: activeId, status: selectedStatus})
+    });
+    const saved = await resp.json();
+    renderRows(saved.items);
+    spinnerVisible = false;
+    spinner.style.display = "none";
+    banner.textContent = `SAVED: ${saved.id} -> ${saved.status}`;
+    banner.style.display = "block";
+    window.__WORKFLOW_STATE__.saved_order = saved.id;
+    window.__WORKFLOW_STATE__.saved_status = saved.status;
+    window.__WORKFLOW_STATE__.done = (saved.id === "ORD-204" && saved.status === "Approved");
+    updateState();
+  });
+</script>
+</body>
+</html>

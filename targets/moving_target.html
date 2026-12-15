@@ -1,0 +1,110 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Pineapple Moving Target Benchmark</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 1280px; height: 720px; overflow: hidden;
+    background: #0f172a; color: #e2e8f0; font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+    user-select: none;
+  }
+  #hud {
+    position: fixed; top: 14px; left: 18px; font-size: 16px; color: #94a3b8;
+    pointer-events: none;
+  }
+  #target {
+    position: absolute; width: 132px; height: 48px; border: 0; border-radius: 8px;
+    background: #ef4444; color: #ffffff; font-size: 17px; font-weight: 700;
+    cursor: pointer; box-shadow: 0 4px 16px rgba(239, 68, 68, 0.35);
+  }
+  #done-banner {
+    display: none; position: absolute; inset: 0; align-items: center; justify-content: center;
+    background: #10b981; color: #052e16; font-size: 42px; font-weight: 800;
+  }
+</style>
+</head>
+<body>
+  <div id="hud">Hits: <span id="hits">0</span> / <span id="total">25</span> | Misses: <span id="misses">0</span></div>
+  <button id="target">TARGET 1</button>
+  <div id="done-banner">COMPLETE</div>
+<script>
+  const params = new URLSearchParams(location.search);
+  const totalRounds = parseInt(params.get("rounds") || "25", 10);
+  document.getElementById("total").textContent = String(totalRounds);
+
+  let seed = 421337;
+  function nextRand() {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  }
+
+  const target = document.getElementById("target");
+  const hitsEl = document.getElementById("hits");
+  const missesEl = document.getElementById("misses");
+  const doneEl = document.getElementById("done-banner");
+
+  let hits = 0;
+  let misses = 0;
+  let paintTs = 0;
+  let firstPaintTs = 0;
+  const reactionMs = [];
+
+  function placeTarget(roundNum) {
+    const x = Math.round(90 + nextRand() * (1280 - 260));
+    const y = Math.round(70 + nextRand() * (720 - 150));
+    target.style.left = x + "px";
+    target.style.top = y + "px";
+    target.textContent = "TARGET " + roundNum;
+    requestAnimationFrame(() => {
+      paintTs = performance.now();
+      if (firstPaintTs === 0) firstPaintTs = paintTs;
+      syncMetrics(false);
+    });
+  }
+
+  function syncMetrics(done) {
+    const totalMs = firstPaintTs > 0 ? (performance.now() - firstPaintTs) : 0;
+    const sorted = [...reactionMs].sort((a, b) => a - b);
+    const p50 = sorted.length ? sorted[Math.floor(sorted.length / 2)] : 0;
+    const p95 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : 0;
+    window.__PINEAPPLE_METRICS__ = {
+      done,
+      hits,
+      misses,
+      total_rounds: totalRounds,
+      hit_rate: (hits + misses) > 0 ? +(hits / (hits + misses)).toFixed(4) : 0,
+      reaction_p50_ms: +p50.toFixed(2),
+      reaction_p95_ms: +p95.toFixed(2),
+      reaction_ms: reactionMs.map(v => +v.toFixed(2)),
+      total_ms: +totalMs.toFixed(2),
+      clicks_per_min: totalMs > 0 ? +((hits * 60000) / totalMs).toFixed(1) : 0
+    };
+  }
+
+  document.addEventListener("mousedown", (e) => {
+    if (doneEl.style.display === "flex") return;
+    if (e.target === target) {
+      const now = performance.now();
+      if (paintTs > 0) reactionMs.push(Math.max(0, now - paintTs));
+      hits += 1;
+      hitsEl.textContent = String(hits);
+      if (hits >= totalRounds) {
+        target.style.display = "none";
+        doneEl.style.display = "flex";
+        syncMetrics(true);
+      } else {
+        paintTs = 0;
+        placeTarget(hits + 1);
+      }
+    } else {
+      misses += 1;
+      missesEl.textContent = String(misses);
+      syncMetrics(false);
+    }
+  });
+
+  placeTarget(1);
+</script>
+</body>
+</html>
