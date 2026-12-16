@@ -458,6 +458,7 @@ class VLLMBackend:
         s1_base_url: str | None = None,
         s1_model: str | None = None,
         s1_entropy_threshold: float = 0.85,
+        reasoning_effort: str = "low",
         jpeg_quality: int = 90,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -466,6 +467,7 @@ class VLLMBackend:
         self.s1_model = s1_model or None
         self._dual_model = bool(self.s1_base_url and self.s1_model)
         self.s1_entropy_threshold = s1_entropy_threshold
+        self.reasoning_effort = reasoning_effort
         self.jpeg_quality = jpeg_quality
         self._sessions: dict[str, _VLLMSession] = {}
         self._client = httpx.AsyncClient(
@@ -608,7 +610,8 @@ class VLLMBackend:
             }
             request_messages = [*sess.messages, pending_user_msg]
 
-        is_qwen = "qwen" in active_model.lower()
+        model_lc = active_model.lower()
+        is_qwen = "qwen" in model_lc
         use_xml_jump = is_qwen and (not compact) and (not use_thinking)
         payload_messages = (
             [*request_messages, {"role": "assistant", "content": XML_TOOL_PREFILL}]
@@ -621,16 +624,20 @@ class VLLMBackend:
             "messages": payload_messages,
             "max_tokens": cfg.max_tokens_think if use_thinking else (32 if compact else cfg.max_tokens_act),
             "temperature": 0.4 if stuck_level >= 2 else 0.0,
-            "logprobs": True,
-            "top_logprobs": 5,
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if not cfg.stateless_single_frame:
+            payload["logprobs"] = True
+            payload["top_logprobs"] = 5
         if is_qwen:
-            payload["chat_template_kwargs"] = {
-                "enable_thinking": use_thinking,
+            ct_kwargs: dict[str, Any] = {
+                "enable_thinking": (use_thinking if compact else True),
                 "preserve_thinking": True,
             }
+            if not compact and self.reasoning_effort:
+                ct_kwargs["reasoning_effort"] = self.reasoning_effort
+            payload["chat_template_kwargs"] = ct_kwargs
         if stuck_level >= 2:
             payload["presence_penalty"] = 0.4
         if compact:

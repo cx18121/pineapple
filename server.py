@@ -160,6 +160,7 @@ def main() -> None:
     parser.add_argument("--s1-vllm-url", default=None)
     parser.add_argument("--s1-model", default=None)
     parser.add_argument("--s1-entropy-threshold", type=float, default=0.85)
+    parser.add_argument("--reasoning-effort", choices=["low", "medium", "xhigh"], default="low")
     args = parser.parse_args()
 
     backend: SessionBackend
@@ -172,6 +173,7 @@ def main() -> None:
             s1_base_url=args.s1_vllm_url,
             s1_model=args.s1_model,
             s1_entropy_threshold=args.s1_entropy_threshold,
+            reasoning_effort=args.reasoning_effort,
         )
 
     asyncio.run(run_server(args.host, args.port, backend))
