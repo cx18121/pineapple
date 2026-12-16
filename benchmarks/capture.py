@@ -10,7 +10,7 @@ import httpx
 import numpy as np
 from PIL import Image
 
-from protocol import compute_dirty_tiles
+from pineapple.protocol import compute_dirty_tiles
 
 
 HF_TRAJ_BASE = "https://huggingface.co/datasets/Hcompany/trajectories/resolve/main"

@@ -8,8 +8,8 @@ import uuid
 import numpy as np
 import websockets
 
-from backend import MockTargetBackend, SessionBackend, SessionConfig, VLLMBackend
-from protocol import (
+from pineapple.backend import MockTargetBackend, SessionBackend, SessionConfig, VLLMBackend
+from pineapple.protocol import (
     FullFramePacket,
     MSG_ACTION,
     MSG_ENV_STATE,

@@ -1,0 +1,188 @@
+import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import socket
+import threading
+import time
+
+import numpy as np
+import websockets
+
+from pineapple.backend import (
+    SessionConfig,
+    VLLMBackend,
+    build_computer_use_tool,
+    parse_action_args,
+)
+from pineapple.protocol import (
+    MSG_ACTION,
+    MSG_INTERRUPT,
+    MSG_OPEN,
+    MSG_READY,
+    pack_frame,
+    pack_json_msg,
+    unpack_msg,
+)
+from pineapple.server import PineappleServer
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def test_tool_schema_and_action_parsing() -> None:
+    mac_props = build_computer_use_tool("macos")["function"]["parameters"]["properties"]
+    web_props = build_computer_use_tool("browser")["function"]["parameters"]["properties"]
+    assert "open_app" in mac_props["action"]["enum"] and "goto" not in mac_props["action"]["enum"]
+    assert "goto" in web_props["action"]["enum"] and "go_back" in web_props["action"]["enum"]
+    assert "result" in web_props
+
+    act = parse_action_args({"action": "type", "text": "hello", "submit": "false", "replace": "true"}, 1280, 720, 3)
+    assert act.submit is False and act.replace is True
+
+    term = parse_action_args({"action": "terminate", "status": "success", "result": "£12.29"}, 1280, 720, 4)
+    assert term.done and term.result == "£12.29"
+
+
+def test_vllm_backend_compound_and_constant_prefix() -> None:
+    seen: list[dict] = []
+
+    class MockVLLM(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n).decode())
+            seen.append(body)
+            if body.get("continue_final_message"):
+                xml = (
+                    "\nkey\n</parameter>\n<parameter=keys>\n[\"cmd\", \"l\"]\n</parameter>\n</function>\n</tool_call>\n"
+                    "<tool_call>\n<function=computer_use>\n<parameter=action>\ntype\n</parameter>\n"
+                    "<parameter=text>\nexample.com\n</parameter>\n<parameter=submit>\ntrue\n</parameter>\n</function>\n</tool_call>"
+                )
+                chunks = [{"choices": [{"delta": {"content": xml}}]}]
+            else:
+                chunks = [
+                    {"choices": [{"delta": {"reasoning": "Open browser."}}]},
+                    {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "c0",
+                                            "function": {"name": "computer_use", "arguments": '{"action":"open_app","app":"Helium"}'},
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                ]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for c in chunks:
+                self.wfile.write(f"data: {json.dumps(c)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    port = _free_port()
+    srv = ThreadingHTTPServer(("127.0.0.1", port), MockVLLM)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    async def run() -> None:
+        b = VLLMBackend(base_url=f"http://127.0.0.1:{port}", model="nvidia/Qwen3.8-27B-NVFP4", reasoning_effort="low")
+        rgb0 = np.zeros((128, 128, 3), dtype=np.uint8)
+        rgb1 = rgb0.copy()
+        rgb1[:64, :64] = 220
+        try:
+            b.open_session("s0", SessionConfig(width=1280, height=832, instruction="test", os_hint="macos", action_format="tool"))
+            r0 = await b.step("s0", rgb0, 0)
+            r1 = await b.step("s0", rgb1, 1)
+            assert r0.action == "open_app" and r0.app == "Helium"
+            assert r1.action == "key" and r1.key == "cmd+l" and len(r1.extra_actions) == 1
+            assert r1.extra_actions[0]["submit"] is True
+            for payload in seen:
+                assert payload["chat_template_kwargs"]["enable_thinking"] is True
+                assert payload["chat_template_kwargs"]["reasoning_effort"] == "low"
+        finally:
+            await b.close()
+            srv.shutdown()
+
+    asyncio.run(run())
+
+
+def test_server_mid_turn_preemption_leaves_atomic_history() -> None:
+    req_count = 0
+
+    class SlowThenFastVLLM(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            nonlocal req_count
+            n = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(n)
+            req_count += 1
+            cur = req_count
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                if cur == 1:
+                    for _ in range(15):
+                        self.wfile.write(b'data: {"choices":[{"delta":{"reasoning":"slow "}}]}\n\n')
+                        self.wfile.flush()
+                        time.sleep(0.1)
+                self.wfile.write(
+                    b'data: {"choices":[{"delta":{"content":"\\nleft_click\\n</parameter>\\n<parameter=coordinate>\\n[500,500]\\n</parameter>\\n</function>\\n</tool_call>"}}]}\n\n'
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    vllm_port = _free_port()
+    ws_port = _free_port()
+    http_srv = ThreadingHTTPServer(("127.0.0.1", vllm_port), SlowThenFastVLLM)
+    threading.Thread(target=http_srv.serve_forever, daemon=True).start()
+
+    async def run() -> None:
+        backend = VLLMBackend(base_url=f"http://127.0.0.1:{vllm_port}", model="nvidia/Qwen3.8-27B-NVFP4")
+        srv = PineappleServer(backend)
+        async with websockets.serve(srv.handle_client, "127.0.0.1", ws_port, max_size=16 * 1024 * 1024):
+            async with websockets.connect(f"ws://127.0.0.1:{ws_port}") as ws:
+                await ws.send(
+                    pack_json_msg(
+                        MSG_OPEN,
+                        {"width": 128, "height": 128, "instruction": "test", "action_format": "tool", "os_hint": "browser"},
+                    )
+                )
+                t, ready = unpack_msg(bytes(await ws.recv()))
+                assert t == MSG_READY
+                sid = ready["session_id"]
+
+                f0 = np.zeros((128, 128, 3), dtype=np.uint8)
+                f1 = np.full((128, 128, 3), 240, dtype=np.uint8)
+                pkt0, _ = pack_frame(0, True, f0, [], np.zeros((0, 32, 32, 3), dtype=np.uint8), 1.0, tile_size=32)
+                pkt1, _ = pack_frame(1, True, f1, [], np.zeros((0, 32, 32, 3), dtype=np.uint8), 1.0, tile_size=32)
+
+                t0 = time.perf_counter()
+                await ws.send(pkt0)
+                await asyncio.sleep(0.2)
+                await ws.send(pack_json_msg(MSG_INTERRUPT, {}))
+                await ws.send(pkt1)
+                mt, act = unpack_msg(bytes(await ws.recv()))
+                assert mt == MSG_ACTION and act["frame_id"] == 1
+                assert (time.perf_counter() - t0) < 1.0
+                sess = backend._sessions[sid]
+                assert [m["role"] for m in sess.messages] == ["system", "user", "assistant", "tool"]
+                assert len(sess.state_tracker.history) == 1
+        await backend.close()
+        http_srv.shutdown()
+
+    asyncio.run(run())

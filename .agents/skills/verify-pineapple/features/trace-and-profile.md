@@ -11,21 +11,21 @@ Trajectory analyzer (`capture.py`) pulls real desktop trajectories and reports p
 
 ## How to get to it (user POV)
 
-- Analyze local traces: `uv run python capture.py --analyze traces/<trajectory_dir>`
-- Pull and analyze a HuggingFace trajectory: `uv run python capture.py --pull <traj_id>`
-- Profile an OpenAI-compatible server: `uv run python bench.py server --base-url <url> --model <model> --frames-dir traces/<dir> --concurrency 1 8 16 32 64 128 --out <file>`
-- Profile SGLang kernels: `uv run python bench.py trace --base-url <url> --model <model> --frames-dir traces/<dir> [--admin-key <key>]`
-- Profile CPU preprocessing (requires `--extra gpu`): `uv run python bench.py preprocess --model <model> --frames-dir traces/<dir>`
+- Analyze local traces: `uv run python benchmarks/capture.py --analyze traces/<trajectory_dir>`
+- Pull and analyze a HuggingFace trajectory: `uv run python benchmarks/capture.py --pull <traj_id>`
+- Profile an OpenAI-compatible server: `uv run python benchmarks/bench.py server --base-url <url> --model <model> --frames-dir traces/<dir> --concurrency 1 8 16 32 64 128 --out <file>`
+- Profile SGLang kernels: `uv run python benchmarks/bench.py trace --base-url <url> --model <model> --frames-dir traces/<dir> [--admin-key <key>]`
+- Profile CPU preprocessing (requires `--extra gpu`): `uv run python benchmarks/bench.py preprocess --model <model> --frames-dir traces/<dir>`
 
 ## Driving it with control-pineapple
 
 Preconditions:
 
 - Working directory is `/Users/charliexue/Projects/personal/pineapple` with `uv sync` complete.
-- At least one local trajectory directory exists under `traces/` (for example `traces/chrome-2-e31830af` or `traces/libreoffice-calc-23-51e8017a`). If absent, pull one first with `uv run python capture.py --pull chrome-2-e31830af`.
+- At least one local trajectory directory exists under `traces/` (for example `traces/chrome-2-e31830af` or `traces/libreoffice-calc-23-51e8017a`). If absent, pull one first with `uv run python benchmarks/capture.py --pull chrome-2-e31830af`.
 
-- **Analyze a local trajectory.** Run `uv run python capture.py --analyze traces/chrome-2-e31830af > "artifacts/verify-$RUN_ID/trace_stats.json"`. Exit code is `0`, and `trace_stats.json` parses as a non-empty JSON array whose `[0]` element contains `frames`, `resolution`, `dirty_p50`, `dirty_p90`, `dirty_mean`, and `by_prev_action`.
-- **Verify `bench.py server` against an OpenAI SSE endpoint.** Against a running vLLM or SGLang server (or an ephemeral local mock SSE HTTP server when verifying CLI wiring offline), run `uv run python bench.py server --base-url "$API_URL" --model "$MODEL" --frames-dir traces/libreoffice-calc-23-51e8017a --steps 3 --concurrency 1 4 --pause-ms 20 --out "artifacts/verify-$RUN_ID/bench_server.json"`. Exit code is `0`, and `runs` contains both `concurrency: 1` and `concurrency: 4` entries, each with `errors == 0`, `ttft_p50_ms`, `decode_p50_ms`, and `max_payload_mb`.
+- **Analyze a local trajectory.** Run `uv run python benchmarks/capture.py --analyze traces/chrome-2-e31830af > "artifacts/verify-$RUN_ID/trace_stats.json"`. Exit code is `0`, and `trace_stats.json` parses as a non-empty JSON array whose `[0]` element contains `frames`, `resolution`, `dirty_p50`, `dirty_p90`, `dirty_mean`, and `by_prev_action`.
+- **Verify `benchmarks/bench.py server` against an OpenAI SSE endpoint.** Against a running vLLM or SGLang server (or an ephemeral local mock SSE HTTP server when verifying CLI wiring offline), run `uv run python benchmarks/bench.py server --base-url "$API_URL" --model "$MODEL" --frames-dir traces/libreoffice-calc-23-51e8017a --steps 3 --concurrency 1 4 --pause-ms 20 --out "artifacts/verify-$RUN_ID/bench_server.json"`. Exit code is `0`, and `runs` contains both `concurrency: 1` and `concurrency: 4` entries, each with `errors == 0`, `ttft_p50_ms`, `decode_p50_ms`, and `max_payload_mb`.
 - **Proof.** Retain `artifacts/verify-$RUN_ID/trace_stats.json` and `artifacts/verify-$RUN_ID/bench_server.json` with exact commands and exit codes.
 
 ## Gotchas

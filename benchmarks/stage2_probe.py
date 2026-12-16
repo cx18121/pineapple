@@ -11,7 +11,7 @@ import httpx
 import numpy as np
 from PIL import Image
 
-from backend import (
+from pineapple.backend import (
     COMPACT_ACTION_REGEX,
     COMPUTER_USE_TOOL,
     ActionResult,
@@ -21,7 +21,7 @@ from backend import (
     parse_compact_action,
     parse_xml_tool_call,
 )
-from protocol import compute_dirty_tiles, pad_to_tile
+from pineapple.protocol import compute_dirty_tiles, pad_to_tile
 
 
 XML_ACTION_PREFIX = "<tool_call>\n<function=computer_use>\n<parameter=action>\n"

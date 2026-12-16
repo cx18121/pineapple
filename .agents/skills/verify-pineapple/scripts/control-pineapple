@@ -57,7 +57,7 @@ ws_handshake_check() {
   local ws_url="$1"
   (cd "$REPO_ROOT" && uv run python - "$ws_url" << 'PY'
 import asyncio, json, sys, websockets
-from protocol import MSG_OPEN, MSG_READY, pack_json_msg, unpack_msg
+from pineapple.protocol import MSG_OPEN, MSG_READY, pack_json_msg, unpack_msg
 
 async def check(url: str) -> None:
     async with websockets.connect(url, open_timeout=5) as ws:
@@ -85,7 +85,7 @@ case "$CMD" in
     (
       cd "$REPO_ROOT"
       uv sync --quiet
-      nohup "${REPO_ROOT}/.venv/bin/python" server.py \
+      nohup "${REPO_ROOT}/.venv/bin/python" -m pineapple.server \
         --backend "$BACKEND" \
         --host 127.0.0.1 \
         --port "$PORT" \
@@ -146,8 +146,8 @@ PY
 import asyncio, json, os, platform, subprocess, sys
 from pathlib import Path
 import websockets
-from client import find_chromium_binary
-from protocol import MSG_OPEN, MSG_READY, pack_json_msg, unpack_msg
+from pineapple.clients.browser import find_chromium_binary
+from pineapple.protocol import MSG_OPEN, MSG_READY, pack_json_msg, unpack_msg
 
 state_path = Path(sys.argv[1])
 ws_override = sys.argv[2]
@@ -201,7 +201,7 @@ except Exception as exc:
 mac_info = None
 if platform.system() == "Darwin":
     try:
-        from mac_client import MacDesktop
+        from pineapple.clients.mac import MacDesktop
         d = MacDesktop(1280, 832)
         mac_info = d.start()
         d.close()
@@ -243,7 +243,7 @@ PY
     SHOT_JPG="${ARTIFACT_DIR}/browser_${TASK}_final.jpg"
     (
       cd "$REPO_ROOT"
-      uv run python client.py \
+      uv run pineapple browser \
         --mode stream \
         --task "$TASK" \
         --server-url "$WS_URL" \
@@ -265,7 +265,7 @@ PY
     SHOT_JPG="${ARTIFACT_DIR}/aim_trainer_final.jpg"
     (
       cd "$REPO_ROOT"
-      uv run python client.py \
+      uv run pineapple browser \
         --mode stream \
         --task url \
         --url "https://humanbenchmark.com/tests/aim" \
@@ -292,15 +292,15 @@ PY
     mkdir -p "$ARTIFACT_DIR"
     (
       cd "$REPO_ROOT"
-      BEFORE_POS="$(uv run python -c 'from mac_client import MacDesktop; d=MacDesktop(); d.start(); print(d.mouse_pos()); d.close()')"
-      uv run python mac_client.py \
+      BEFORE_POS="$(uv run python -c 'from pineapple.clients.mac import MacDesktop; d=MacDesktop(); d.start(); print(d.mouse_pos()); d.close()')"
+      uv run pineapple mac \
         --server-url "$WS_URL" \
         --task "$TASK" \
         --dry-run \
         ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
         > "${ARTIFACT_DIR}/mac_dry.stdout.txt" \
         2> "${ARTIFACT_DIR}/mac_dry.stderr.txt"
-      AFTER_POS="$(uv run python -c 'from mac_client import MacDesktop; d=MacDesktop(); d.start(); print(d.mouse_pos()); d.close()')"
+      AFTER_POS="$(uv run python -c 'from pineapple.clients.mac import MacDesktop; d=MacDesktop(); d.start(); print(d.mouse_pos()); d.close()')"
       RUN_DIR="$(grep -oE 'trace_dir=[^ ]+' "${ARTIFACT_DIR}/mac_dry.stdout.txt" | head -n 1 | cut -d= -f2)"
       if [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]]; then
         rm -rf "${ARTIFACT_DIR}/mac_run"

@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from backend import (
+from pineapple.backend import (
     COMPUTER_USE_TOOL,
     XML_TOOL_PREFILL,
     ActionResult,
@@ -18,7 +18,7 @@ from backend import (
     parse_action_args,
     parse_xml_tool_call,
 )
-from protocol import compute_dirty_tiles, pad_to_tile
+from pineapple.protocol import compute_dirty_tiles, pad_to_tile
 
 
 def load_aim_frames(frames_dir: Path, limit: int) -> list[tuple[str, np.ndarray]]:

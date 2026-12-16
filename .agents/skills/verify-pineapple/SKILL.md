@@ -1,18 +1,18 @@
 ---
 name: verify-pineapple
-description: End-to-end verification harness for Pineapple's binary tile-delta WebSocket streaming server, headless Chromium CDP browser client (local benchmarks and live external URLs such as Human Benchmark Aim Trainer), live macOS ScreenCaptureKit desktop client, and trajectory/server profiling CLIs. Reach for this skill after changing protocol.py, backend.py, server.py, client.py, mac_client.py, mac_helper.swift, capture.py, bench.py, or targets/.
+description: End-to-end verification harness for Pineapple's binary tile-delta WebSocket streaming server, headless Chromium CDP browser client (local benchmarks and live external URLs such as Human Benchmark Aim Trainer), live macOS ScreenCaptureKit desktop client, and trajectory/server profiling CLIs. Reach for this skill after changing src/pineapple/, benchmarks/, tests/, or targets/.
 ---
 
 # Verify Pineapple
 
 Pineapple is a Computer-Use Agent (CUA) streaming inference server and client suite with six user-facing verification surfaces:
 
-1. **Local browser moving-target benchmark.** Stateful binary tile-delta WebSocket server (`server.py`) with `mock` (`$0` local) or `vllm` (live GPU) backends, driven by `client.py --task moving_target`.
-2. **Local browser workflow and CDP settle.** `client.py --task workflow` against `targets/workflow_app.html` (`600 ms` `/api/search` + `200 ms` `/api/save` spinners) with same-origin main-frame CDP settling.
-3. **Local browser reliability suite.** `client.py --task <multi_tab|scroll_hover|drag_slider|error_recovery>` testing multi-tab `ctrl+tab`, pre-filled `replace`, `MSG_ENV_STATE`, `hover`, `drag`, and async HTTP `422` + Unicode recovery.
-4. **Unattended external URL and Aim Trainer streaming.** `client.py --task url --url <url> --instruction <prompt>` (wrapped by `control-pineapple run-aim` for `https://humanbenchmark.com/tests/aim`) driving real live websites headlessly without touching the host mouse or keyboard.
-5. **macOS desktop surface.** `mac_client.py` plus native Swift `ScreenCaptureKit`/`CGEvent` helper (`.mac_helper`, compiled from `mac_helper.swift`), supporting safe `--dry-run`, `ENV_STATE`, safe clipboard paste, and global `Cmd+Shift+.` abort.
-6. **Offline trace analyzer and server profiler CLIs.** `capture.py` (`32x32` dirty-tile ratios) and `bench.py` (multi-turn SSE concurrency sweeps, SGLang kernel traces, CPU multimodal preprocessing).
+1. **Local browser moving-target benchmark.** Stateful binary tile-delta WebSocket server (`pineapple serve`) with `mock` (`$0` local) or `vllm` (live GPU) backends, driven by `pineapple browser --task moving_target`.
+2. **Local browser workflow and CDP settle.** `pineapple browser --task workflow` against `targets/workflow_app.html` (`600 ms` `/api/search` + `200 ms` `/api/save` spinners) with same-origin main-frame CDP settling.
+3. **Local browser reliability suite.** `pineapple browser --task <multi_tab|scroll_hover|drag_slider|error_recovery>` testing multi-tab `ctrl+tab`, pre-filled `replace`, `MSG_ENV_STATE`, `hover`, `drag`, and async HTTP `422` + Unicode recovery.
+4. **Unattended external URL and Aim Trainer streaming.** `pineapple browser --task url --url <url> --instruction <prompt>` (wrapped by `control-pineapple run-aim` for `https://humanbenchmark.com/tests/aim`) driving real live websites headlessly without touching the host mouse or keyboard.
+5. **macOS desktop surface.** `pineapple mac` plus native Swift `ScreenCaptureKit`/`CGEvent` helper (`.mac_helper`, compiled from `src/pineapple/clients/mac_helper.swift`), supporting safe `--dry-run`, `ENV_STATE`, `open_app`, atomic clipboard paste, and global `Cmd+Shift+.` abort.
+6. **Offline trace analyzer and server profiler CLIs.** `benchmarks/capture.py` (`32x32` dirty-tile ratios) and `benchmarks/bench.py` (multi-turn SSE concurrency sweeps, SGLang kernel traces, CPU multimodal preprocessing).
 
 Read [`features/README.md`](./features/README.md) first to pick the feature recipes covering your change.
 

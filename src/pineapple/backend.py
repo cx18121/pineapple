@@ -14,7 +14,7 @@ import httpx
 import numpy as np
 from PIL import Image
 
-from protocol import VisualStateTracker
+from pineapple.protocol import VisualStateTracker
 
 
 def build_computer_use_tool(os_hint: str) -> dict[str, Any]:

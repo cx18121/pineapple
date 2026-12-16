@@ -16,7 +16,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 import websockets
 
-from protocol import (
+from pineapple.protocol import (
     MSG_ACTION,
     MSG_ENV_STATE,
     MSG_INTERRUPT,
@@ -30,8 +30,8 @@ from protocol import (
 
 
 HELPER_SRC = Path(__file__).resolve().parent / "mac_helper.swift"
-HELPER_BIN = Path(__file__).resolve().parent / ".mac_helper"
-RUNS_DIR = Path(__file__).resolve().parent / "runs"
+HELPER_BIN = Path(__file__).resolve().parents[3] / ".mac_helper"
+RUNS_DIR = Path(__file__).resolve().parents[3] / "runs"
 FRAME_HDR = struct.Struct("!IIII")
 
 

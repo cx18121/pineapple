@@ -24,8 +24,8 @@ import numpy as np
 from PIL import Image
 import websockets
 
-from backend import SessionConfig, VLLMBackend
-from protocol import (
+from pineapple.backend import SessionConfig, VLLMBackend
+from pineapple.protocol import (
     MSG_ACTION,
     MSG_ENV_STATE,
     MSG_INTERRUPT,
@@ -38,7 +38,7 @@ from protocol import (
 )
 
 
-TARGETS_DIR = Path(__file__).resolve().parent / "targets"
+TARGETS_DIR = Path(__file__).resolve().parents[3] / "targets"
 TRACKED_RESOURCE_TYPES = {"Document", "XHR", "Fetch"}
 
 
