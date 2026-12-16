@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+from collections import deque
 import glob
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -144,10 +145,18 @@ def start_target_http_server(search_delay_s: float = 0.6, save_delay_s: float = 
 
 
 class CDPBrowser:
-    def __init__(self, width: int = 1280, height: int = 720, chrome_path: str | None = None) -> None:
+    def __init__(
+        self,
+        width: int = 1280,
+        height: int = 720,
+        chrome_path: str | None = None,
+        use_screencast: bool = True,
+        ring_size: int = 4,
+    ) -> None:
         self.width = width
         self.height = height
         self.chrome_path = chrome_path or find_chromium_binary()
+        self.use_screencast = use_screencast
         self._proc: subprocess.Popen[bytes] | None = None
         self._tmpdir: str | None = None
         self._cdp_port: int = 0
@@ -163,6 +172,12 @@ class CDPBrowser:
         self._loading_frame = False
         self._settled_event = asyncio.Event()
         self._settled_event.set()
+        self._frames: deque[tuple[int, float, bytes]] = deque(maxlen=max(1, ring_size))
+        self._frame_seq: int = 0
+        self._min_capture_seq: int = 0
+        self._frame_event = asyncio.Event()
+        self._decoded_seq: int = -1
+        self._decoded_rgb: np.ndarray | None = None
 
     def _list_page_targets(self) -> list[dict[str, Any]]:
         pages = httpx.get(f"http://127.0.0.1:{self._cdp_port}/json/list", timeout=2.0).json()
@@ -191,6 +206,12 @@ class CDPBrowser:
         self._main_frame_id = None
         self._loading_frame = False
         self._settled_event.set()
+        self._frames.clear()
+        self._frame_seq = 0
+        self._min_capture_seq = 0
+        self._frame_event.clear()
+        self._decoded_seq = -1
+        self._decoded_rgb = None
         if page_url:
             self._origin_host = urlparse(page_url).netloc
 
@@ -204,6 +225,16 @@ class CDPBrowser:
             "Emulation.setDeviceMetricsOverride",
             {"width": self.width, "height": self.height, "deviceScaleFactor": 1, "mobile": False},
         )
+        if self.use_screencast:
+            await self.send(
+                "Page.startScreencast",
+                {
+                    "format": "png",
+                    "maxWidth": self.width,
+                    "maxHeight": self.height,
+                    "everyNthFrame": 1,
+                },
+            )
 
     async def start(self) -> None:
         with socket.socket() as s:
@@ -347,6 +378,25 @@ class CDPBrowser:
                     if not self._origin_host or urlparse(req_url).netloc == self._origin_host:
                         self._pending_net[str(params["requestId"])] = time.perf_counter()
                         self._settled_event.clear()
+            elif method == "Page.screencastFrame":
+                session_id = params.get("sessionId")
+                data_b64 = params.get("data")
+                if data_b64:
+                    raw_img = base64.b64decode(data_b64)
+                    self._frame_seq += 1
+                    self._frames.append((self._frame_seq, time.perf_counter(), raw_img))
+                    self._frame_event.set()
+                if session_id is not None:
+                    self._next_id += 1
+                    await self._ws.send(
+                        json.dumps(
+                            {
+                                "id": self._next_id,
+                                "method": "Page.screencastFrameAck",
+                                "params": {"sessionId": session_id},
+                            }
+                        )
+                    )
             elif method in ("Network.loadingFinished", "Network.loadingFailed"):
                 req_id = str(params.get("requestId", ""))
                 self._pending_net.pop(req_id, None)
@@ -367,6 +417,8 @@ class CDPBrowser:
         self._pending_net.clear()
         self._loading_frame = True
         self._settled_event.clear()
+        self._min_capture_seq = self._frame_seq
+        self._frame_event.clear()
         res = await self.send("Page.navigate", {"url": url})
         if res.get("frameId"):
             self._main_frame_id = str(res["frameId"])
@@ -395,8 +447,38 @@ class CDPBrowser:
             )
         return waited
 
-    async def capture_rgb(self) -> tuple[np.ndarray, float]:
+    async def _capture_screenshot_fallback(self) -> np.ndarray:
+        res = await self.send("Page.captureScreenshot", {"format": "png"})
+        raw = base64.b64decode(res["data"])
+        return np.asarray(Image.open(BytesIO(raw)).convert("RGB"))
+
+    async def capture_rgb(self, wait_fresh_s: float = 0.08) -> tuple[np.ndarray, float]:
         t0 = time.perf_counter()
+        if self.use_screencast:
+            if self._frame_seq <= self._min_capture_seq:
+                self._frame_event.clear()
+                deadline = t0 + wait_fresh_s
+                while self._frame_seq <= self._min_capture_seq:
+                    rem = deadline - time.perf_counter()
+                    if rem <= 0:
+                        break
+                    try:
+                        await asyncio.wait_for(self._frame_event.wait(), timeout=rem)
+                    except asyncio.TimeoutError:
+                        break
+                    self._frame_event.clear()
+            if self._frames:
+                seq, _, raw_bytes = self._frames[-1]
+                if seq == self._decoded_seq and self._decoded_rgb is not None:
+                    return self._decoded_rgb, (time.perf_counter() - t0) * 1000.0
+                rgb = np.asarray(Image.open(BytesIO(raw_bytes)).convert("RGB"))
+                if rgb.shape == (self.height, self.width, 3):
+                    self._decoded_seq = seq
+                    self._decoded_rgb = rgb
+                    return rgb, (time.perf_counter() - t0) * 1000.0
+            rgb = await self._capture_screenshot_fallback()
+            return rgb, (time.perf_counter() - t0) * 1000.0
+
         res = await self.send("Page.captureScreenshot", {"format": "png"})
         raw = base64.b64decode(res["data"])
         rgb = np.asarray(Image.open(BytesIO(raw)).convert("RGB"))
@@ -427,6 +509,9 @@ class CDPBrowser:
     async def execute_action(self, act: dict[str, Any]) -> float:
         t0 = time.perf_counter()
         kind = str(act.get("action", "wait"))
+        if kind != "wait":
+            self._min_capture_seq = self._frame_seq
+            self._frame_event.clear()
         x = int(act.get("x", 0))
         y = int(act.get("y", 0))
         if kind in ("left_click", "double_click", "right_click"):
