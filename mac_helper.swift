@@ -346,6 +346,38 @@ func postKeyCombo(_ combo: String) {
     postKey(code, flags: flags)
 }
 
+func openOrFocusApp(_ rawName: String) -> Bool {
+    let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    let alt = trimmed.lowercased().hasPrefix("apple ") ? String(trimmed.dropFirst(6)) : trimmed
+    let targets = [trimmed.lowercased(), alt.lowercased()]
+    let running = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+    for app in running {
+        let name = (app.localizedName ?? "").lowercased()
+        if targets.contains(name) || targets.contains(where: { name.contains($0) || $0.contains(name) }) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            p.arguments = ["-a", app.localizedName ?? alt]
+            try? p.run()
+            p.waitUntilExit()
+            app.activate()
+            return true
+        }
+    }
+    for candidate in [trimmed, alt] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        p.arguments = ["-a", candidate]
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+        if p.terminationStatus == 0 {
+            return true
+        }
+    }
+    return false
+}
+
 func currentEnvState() -> String {
     var active = "Unknown"
     var seenVis = Set<String>()
@@ -516,6 +548,12 @@ while let line = readLine() {
             postKeyCombo(parts[1])
         }
         writeLine("OK")
+    case "OPEN_APP":
+        if parts.count >= 2, let raw = Data(base64Encoded: parts[1]), let name = String(data: raw, encoding: .utf8) {
+            writeLine(openOrFocusApp(name) ? "OK" : "ERR")
+        } else {
+            writeLine("ERR")
+        }
     case "SCROLL":
         if parts.count >= 4, let x = Double(parts[1]), let y = Double(parts[2]), let dy = Int32(parts[3]) {
             postScroll(x: x, y: y, dy: dy)

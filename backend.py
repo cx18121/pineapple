@@ -17,51 +17,54 @@ from PIL import Image
 from protocol import VisualStateTracker
 
 
-COMPUTER_USE_TOOL: dict[str, Any] = {
-    "type": "function",
-    "function": {
-        "name": "computer_use",
-        "description": "Control the screen with mouse and keyboard on a 0..1000 normalized coordinate grid.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": [
-                        "left_click",
-                        "double_click",
-                        "right_click",
-                        "hover",
-                        "drag",
-                        "type",
-                        "key",
-                        "scroll",
-                        "wait",
-                        "terminate",
-                    ],
-                },
-                "coordinate": {
-                    "type": "array",
-                    "items": {"type": "number"},
-                    "minItems": 2,
-                    "maxItems": 2,
-                },
-                "end_coordinate": {
-                    "type": "array",
-                    "items": {"type": "number"},
-                    "minItems": 2,
-                    "maxItems": 2,
-                },
-                "text": {"type": "string"},
-                "replace": {"type": "boolean"},
-                "keys": {"type": "array", "items": {"type": "string"}},
-                "pixels": {"type": "number", "description": "Scroll delta: negative scrolls down, positive scrolls up."},
-                "status": {"type": "string", "enum": ["success", "failure"]},
-            },
-            "required": ["action"],
+def build_computer_use_tool(os_hint: str) -> dict[str, Any]:
+    actions = [
+        "left_click",
+        "double_click",
+        "right_click",
+        "hover",
+        "drag",
+        "type",
+        "key",
+        "scroll",
+        "wait",
+        "terminate",
+    ]
+    props: dict[str, Any] = {
+        "action": {"type": "string", "enum": actions},
+        "coordinate": {
+            "type": "array",
+            "items": {"type": "number"},
+            "minItems": 2,
+            "maxItems": 2,
         },
-    },
-}
+        "end_coordinate": {
+            "type": "array",
+            "items": {"type": "number"},
+            "minItems": 2,
+            "maxItems": 2,
+        },
+        "text": {"type": "string"},
+        "replace": {"type": "boolean"},
+        "submit": {"type": "boolean", "description": "If true on type, press Enter immediately after typing."},
+        "keys": {"type": "array", "items": {"type": "string"}},
+        "pixels": {"type": "number", "description": "Scroll delta: negative scrolls down, positive scrolls up."},
+        "status": {"type": "string", "enum": ["success", "failure"]},
+    }
+    if os_hint == "macos":
+        actions.insert(-2, "open_app")
+        props["app"] = {"type": "string", "description": "macOS app name to focus or launch directly (e.g. Helium, Notes, Spotify)."}
+    return {
+        "type": "function",
+        "function": {
+            "name": "computer_use",
+            "description": "Control the screen with mouse and keyboard on a 0..1000 normalized coordinate grid.",
+            "parameters": {"type": "object", "properties": props, "required": ["action"]},
+        },
+    }
+
+
+COMPUTER_USE_TOOL: dict[str, Any] = build_computer_use_tool("browser")
 
 COMPACT_ACTION_REGEX = (
     r"(click\(\d{1,4},\d{1,4}\)"
@@ -90,12 +93,18 @@ FLOAT_ROUND_SPEC = {
 
 def build_system_prompt(action_format: str, os_hint: str) -> str:
     env_label = "macOS desktop" if os_hint == "macos" else "web browser viewport"
+    mac_rule = (
+        "\n4. On macOS, use action='open_app' with app='<AppName>' to focus or launch apps directly instead of cmd+tab or menu icons, and always use Cmd (never Ctrl/Alt) for macOS shortcuts (Cmd+L URL bar, Cmd+T new tab, Cmd+N new note)."
+        if os_hint == "macos"
+        else ""
+    )
     core = (
         f"Environment: live {env_label}. Coordinates use a 0..1000 normalized grid (x=0 left, x=1000 right, y=0 top, y=1000 bottom).\n"
         "Operating principles:\n"
         "1. Ground both actions and any content you write strictly in what is visibly loaded on screen. Never guess coordinates for unseen elements or fill in unverified information from memory; if a target app is not visible, switch to or launch it first, and if content is still loading, wait until real data appears.\n"
         "2. Verify visual progress after every step. If a prior action had no visible effect or misfired, never repeat it unchanged; diagnose what happened from the current screen and switch strategy.\n"
         "3. Prefer direct native shortcuts over hunting through menus, aim clicks at the geometric center of controls, and terminate only once the full goal is visibly complete on screen."
+        f"{mac_rule}"
     )
     if action_format == "compact":
         return (
@@ -103,7 +112,12 @@ def build_system_prompt(action_format: str, os_hint: str) -> str:
             "Output ONLY one compact action with no surrounding text:\n"
             "click(x,y) | double_click(x,y) | right_click(x,y) | hover(x,y) | drag(x1,y1,x2,y2) | type(x,y,\"text\") | type(\"text\") | key(Name) | scroll(x,y,dy) | wait() | done()"
         )
-    return f"{core}\nEmit exactly one computer_use tool call per turn."
+    return (
+        f"{core}\n"
+        "Emit 1 to 3 chained computer_use tool calls in a single turn when the sequence is deterministic "
+        "(for example key(['cmd','l']) + type(text='...', submit=true), or click + type(submit=true)), "
+        "and stop after any action whose result needs visual verification."
+    )
 
 
 @dataclass(frozen=True)
@@ -117,7 +131,7 @@ class SessionConfig:
     os_hint: str = "browser"
     fold_threshold: int = 16
     fold_chunk: int = 10
-    max_tokens_act: int = 96
+    max_tokens_act: int = 192
     max_tokens_think: int = 1024
 
 
@@ -135,6 +149,8 @@ class ActionResult:
     norm_end_y: int = 0
     text: str = ""
     replace: bool = False
+    submit: bool = False
+    app: str = ""
     key: str = ""
     scroll_dy: int = 0
     done: bool = False
@@ -191,20 +207,26 @@ def norm_to_px(nx: float, ny: float, width: int, height: int) -> tuple[int, int,
     return int(round((cx / 1000.0) * width)), int(round((cy / 1000.0) * height)), int(round(cx)), int(round(cy))
 
 
+def parse_all_xml_tool_calls(text: str) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    for fn_match in re.finditer(r"<function=computer_use>(.*?)</function>", text, re.DOTALL):
+        body = fn_match.group(1)
+        args: dict[str, Any] = {}
+        for pm in re.finditer(r"<parameter=([^>]+)>(.*?)</parameter>", body, re.DOTALL):
+            key = pm.group(1).strip()
+            raw_val = pm.group(2).strip()
+            try:
+                args[key] = json.loads(raw_val)
+            except json.JSONDecodeError:
+                args[key] = raw_val
+        if "action" in args:
+            calls.append(args)
+    return calls
+
+
 def parse_xml_tool_call(text: str) -> dict[str, Any] | None:
-    fn_match = re.search(r"<function=computer_use>(.*?)</function>", text, re.DOTALL)
-    if not fn_match:
-        return None
-    body = fn_match.group(1)
-    args: dict[str, Any] = {}
-    for pm in re.finditer(r"<parameter=([^>]+)>(.*?)</parameter>", body, re.DOTALL):
-        key = pm.group(1).strip()
-        raw_val = pm.group(2).strip()
-        try:
-            args[key] = json.loads(raw_val)
-        except json.JSONDecodeError:
-            args[key] = raw_val
-    return args if "action" in args else None
+    calls = parse_all_xml_tool_calls(text)
+    return calls[0] if calls else None
 
 
 def parse_compact_action(text: str, width: int, height: int, frame_id: int) -> ActionResult | None:
@@ -273,6 +295,8 @@ def parse_action_args(
         act = "type_at"
     text = str(args.get("text") or "").replace("\\n", "\n")
     replace_flag = bool(args.get("replace", False))
+    submit_flag = bool(args.get("submit", False))
+    app_name = str(args.get("app") or (text if act == "open_app" else "")).strip()
     keys = args.get("keys")
     key = "+".join(str(k) for k in keys) if isinstance(keys, list) else str(keys or "")
     scroll_dy = int(round(float(args.get("pixels") or 0)))
@@ -291,6 +315,8 @@ def parse_action_args(
         norm_end_y=eny,
         text=text,
         replace=replace_flag,
+        submit=submit_flag,
+        app=app_name,
         key=key,
         scroll_dy=scroll_dy,
         done=done,
@@ -332,6 +358,8 @@ def format_action_summary(res: ActionResult) -> str:
     if res.action == "type":
         rep = ",replace" if res.replace else ""
         return f"type({res.text[:32]!r}{rep})"
+    if res.action == "open_app":
+        return f"open_app({res.app!r})"
     if res.action == "key":
         return f"key({res.key})"
     if res.action == "scroll":
@@ -346,6 +374,8 @@ def action_signature(res: ActionResult) -> tuple[Any, ...]:
         return (res.action, res.norm_x // 12, res.norm_y // 12, res.norm_end_x // 12, res.norm_end_y // 12)
     if res.action in ("type", "type_at"):
         return (res.action, res.norm_x // 12, res.norm_y // 12, res.text)
+    if res.action == "open_app":
+        return ("open_app", res.app.lower())
     if res.action == "key":
         return (res.action, res.key.lower())
     if res.action == "scroll":
@@ -586,11 +616,12 @@ class VLLMBackend:
             if not use_thinking:
                 payload["structured_outputs"] = {"regex": COMPACT_ACTION_REGEX}
         else:
-            payload["tools"] = [COMPUTER_USE_TOOL]
+            payload["tools"] = [build_computer_use_tool(cfg.os_hint)]
             if use_xml_jump:
                 payload["continue_final_message"] = True
                 payload["add_generation_prompt"] = False
-                payload["stop"] = ["</function>"]
+                if cfg.stateless_single_frame:
+                    payload["stop"] = ["</function>"]
 
         req_t0 = time.perf_counter()
         first_tok_at: float | None = None
@@ -704,35 +735,53 @@ class VLLMBackend:
             )
             return replace(base, raw_output=content, **telemetry)
 
-        parsed_args: dict[str, Any] | None = None
-        tool_call_id = f"call_{sess.step_count}"
+        parsed_calls: list[tuple[str, dict[str, Any]]] = []
         raw_error = ""
         raw_tool_str = ""
 
         if tool_accum:
-            first = tool_accum[min(tool_accum)]
-            tool_call_id = first["id"]
-            raw_tool_str = "".join(first["args"])
-            try:
-                candidate = json.loads(raw_tool_str)
-                if isinstance(candidate, dict):
-                    parsed_args = candidate
-            except json.JSONDecodeError as exc:
-                raw_error = f"invalid_tool_json:{exc}"
-        if parsed_args is None:
-            xml_source = f"{XML_TOOL_PREFILL}{content}\n</function>\n</tool_call>" if use_xml_jump else content
-            parsed_args = parse_xml_tool_call(xml_source)
-        if parsed_args is None and not raw_error:
+            raw_parts: list[str] = []
+            for idx in sorted(tool_accum):
+                entry = tool_accum[idx]
+                arg_str = "".join(entry["args"])
+                raw_parts.append(arg_str)
+                try:
+                    candidate = json.loads(arg_str)
+                    if isinstance(candidate, dict) and "action" in candidate:
+                        parsed_calls.append((entry["id"], candidate))
+                except json.JSONDecodeError as exc:
+                    if not raw_error:
+                        raw_error = f"invalid_tool_json:{exc}"
+            raw_tool_str = " | ".join(raw_parts)
+        if not parsed_calls:
+            if use_xml_jump:
+                xml_source = f"{XML_TOOL_PREFILL}{content}"
+                if "</function>" not in xml_source:
+                    xml_source += "\n</function>\n</tool_call>"
+            else:
+                xml_source = content
+            for idx, call_args in enumerate(parse_all_xml_tool_calls(xml_source)):
+                parsed_calls.append((f"call_{sess.step_count}_{idx}", call_args))
+        parsed_calls = parsed_calls[:4]
+        if not parsed_calls and not raw_error:
             raw_error = f"missing_tool_call:{content[:120]}"
 
-        base = (
-            parse_action_args(parsed_args, cfg.width, cfg.height, frame_id)
-            if parsed_args is not None
-            else ActionResult(frame_id=frame_id, action="wait", raw_error=raw_error)
-        )
+        if parsed_calls:
+            action_objs = [parse_action_args(c_args, cfg.width, cfg.height, frame_id) for _, c_args in parsed_calls]
+            base = action_objs[0]
+            if len(action_objs) > 1 and not base.done:
+                extras: list[dict[str, Any]] = []
+                for extra_act in action_objs[1:]:
+                    if extra_act.done:
+                        break
+                    extras.append(extra_act.to_dict())
+                if extras:
+                    base = replace(base, extra_actions=extras)
+        else:
+            base = ActionResult(frame_id=frame_id, action="wait", raw_error=raw_error)
 
         if not cfg.stateless_single_frame:
-            if parsed_args is not None:
+            if parsed_calls:
                 if not appended_user_to_history:
                     sess.messages.append({"role": "user", "content": f"{env_prefix}[S1 observation]"})
                 assistant_msg = {
@@ -740,40 +789,46 @@ class VLLMBackend:
                     "content": "",
                     "tool_calls": [
                         {
-                            "id": tool_call_id,
+                            "id": cid,
                             "type": "function",
                             "function": {
                                 "name": "computer_use",
-                                "arguments": json.dumps(parsed_args, separators=(",", ":")),
+                                "arguments": json.dumps(c_args, separators=(",", ":")),
                             },
                         }
+                        for cid, c_args in parsed_calls
                     ],
                 }
                 if reasoning:
                     assistant_msg["reasoning_content"] = reasoning
                 sess.messages.append(assistant_msg)
                 sig = action_signature(base)
-                if sig == sess.last_action_sig and base.action != "scroll":
+                if len(parsed_calls) == 1 and sig == sess.last_action_sig and base.action != "scroll":
                     sess.repeat_streak += 1
                 else:
                     sess.last_action_sig = sig
                     sess.repeat_streak = 1
-                sess.last_action_summary = format_action_summary(base)
-                sess.recent_actions.append(sess.last_action_summary)
+                chain_summary = " + ".join(
+                    format_action_summary(parse_action_args(c_args, cfg.width, cfg.height, frame_id))
+                    for _, c_args in parsed_calls
+                )
+                sess.last_action_summary = chain_summary
+                sess.recent_actions.append(chain_summary)
                 sess.recent_actions = sess.recent_actions[-3:]
-                tool_feedback = (
-                    f"Repeated {sess.last_action_summary} ({sess.repeat_streak}x); verify screen changed before repeating."
-                    if sess.repeat_streak >= 2
-                    else f"Dispatched {parsed_args.get('action')}."
-                )
-                sess.messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call_id,
-                        "name": "computer_use",
-                        "content": tool_feedback,
-                    }
-                )
+                for idx, (cid, c_args) in enumerate(parsed_calls):
+                    tool_feedback = (
+                        f"Repeated {sess.last_action_summary} ({sess.repeat_streak}x); verify screen changed before repeating."
+                        if (idx == 0 and sess.repeat_streak >= 2)
+                        else f"Dispatched {c_args.get('action')}."
+                    )
+                    sess.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": cid,
+                            "name": "computer_use",
+                            "content": tool_feedback,
+                        }
+                    )
             else:
                 if appended_user_to_history:
                     sess.messages.pop()
@@ -782,7 +837,7 @@ class VLLMBackend:
                     "Keep reasoning brief and emit one valid computer_use tool call."
                 )
 
-        if parsed_args is not None or cfg.stateless_single_frame:
+        if parsed_calls or cfg.stateless_single_frame:
             sess.step_count += 1
         return replace(base, raw_output=raw_tool_str or content, **telemetry)
 

@@ -222,12 +222,24 @@ class MacDesktop:
             cmd = "TYPE_REPLACE" if act.get("replace") else "TYPE"
             self._write_cmd(f"{cmd} {lx} {ly} {b64}")
             self._read_line()
+            if act.get("submit"):
+                self._write_cmd("KEY enter")
+                self._read_line()
             moved_to = (lx, ly)
         elif kind == "type":
             b64 = base64.b64encode(str(act.get("text", "")).encode("utf-8")).decode("ascii")
             cmd = "TYPE_RAW_REPLACE" if act.get("replace") else "TYPE_RAW"
             self._write_cmd(f"{cmd} {b64}")
             self._read_line()
+            if act.get("submit"):
+                self._write_cmd("KEY enter")
+                self._read_line()
+        elif kind == "open_app":
+            app_name = str(act.get("app") or act.get("text") or "").strip()
+            if app_name:
+                b64 = base64.b64encode(app_name.encode("utf-8")).decode("ascii")
+                self._write_cmd(f"OPEN_APP {b64}")
+                self._read_line()
         elif kind == "key":
             key = str(act.get("key", "")).strip()
             if key:
@@ -391,11 +403,12 @@ async def run_mac_session(args: argparse.Namespace) -> dict[str, Any]:
                     if not args.quiet:
                         sys_tag = "S2" if act.get("thinking_used") else "S1"
                         reas_snip = str(act.get("reasoning") or "").replace("\n", " ")[:90]
+                        extra_tag = f" (+{len(act.get('extra_actions') or [])})" if act.get("extra_actions") else ""
                         print(
                             f"[{step_idx:2d} {sys_tag}] cap={cap_ms:4.1f}ms gpu={wire_ms:5.1f}ms "
                             f"({act['ttft_ms']:.0f}+{act['decode_ms']:.0f}) H={act.get('action_entropy',0):.2f} "
                             f"rev={act.get('revisit_count',0)} dirty={dirty_ratio:.2f} "
-                            f"-> {act['action']} ({lx},{ly}) {act.get('text') or act.get('key') or ''}"
+                            f"-> {act['action']}{extra_tag} ({lx},{ly}) {act.get('app') or act.get('text') or act.get('key') or ''}"
                             + (f" | think: {reas_snip}" if reas_snip else ""),
                             flush=True,
                         )

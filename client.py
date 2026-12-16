@@ -483,12 +483,18 @@ class CDPBrowser:
             text = str(act.get("text", ""))
             if text:
                 await self.send("Input.insertText", {"text": text})
+            if act.get("submit"):
+                await self.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+                await self.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
         elif kind == "type":
             if act.get("replace"):
                 await self._select_all_and_clear()
             text = str(act.get("text", ""))
             if text:
                 await self.send("Input.insertText", {"text": text})
+            if act.get("submit"):
+                await self.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+                await self.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
         elif kind == "key":
             raw_key = str(act.get("key", "")).strip()
             combo = raw_key.lower()
