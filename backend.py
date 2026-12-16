@@ -154,6 +154,7 @@ class ActionResult:
     reasoning: str = ""
     raw_output: str = ""
     raw_error: str = ""
+    model_used: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -310,6 +311,33 @@ def fold_old_screenshots(messages: list[dict[str, Any]], fold_threshold: int, fo
         messages[m_idx]["content"][p_idx] = {"type": "text", "text": "[Image omitted]"}
 
 
+def extract_plan_tail(reasoning: str, max_chars: int = 240) -> str:
+    clean = " ".join(reasoning.strip().split())
+    if not clean:
+        return ""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if s.strip()]
+    tail = " ".join(sentences[-2:]) if len(sentences) >= 2 else clean
+    return tail[-max_chars:].strip() if len(tail) > max_chars else tail
+
+
+def format_action_summary(res: ActionResult) -> str:
+    if res.action in ("left_click", "double_click", "right_click", "hover"):
+        return f"{res.action}({res.norm_x},{res.norm_y})"
+    if res.action == "drag":
+        return f"drag({res.norm_x},{res.norm_y}->{res.norm_end_x},{res.norm_end_y})"
+    if res.action == "type_at":
+        rep = ",replace" if res.replace else ""
+        return f"type_at({res.norm_x},{res.norm_y},{res.text[:32]!r}{rep})"
+    if res.action == "type":
+        rep = ",replace" if res.replace else ""
+        return f"type({res.text[:32]!r}{rep})"
+    if res.action == "key":
+        return f"key({res.key})"
+    if res.action == "scroll":
+        return f"scroll({res.scroll_dy})"
+    return res.action
+
+
 @dataclass
 class _VLLMSession:
     config: SessionConfig
@@ -319,6 +347,8 @@ class _VLLMSession:
     step_count: int = 0
     last_entropy: float = 0.0
     pending_error: str = ""
+    recent_actions: list[str] = field(default_factory=list)
+    s2_plan_tail: str = ""
 
 
 def token_entropy_stats(logprob_items: list[dict[str, Any]]) -> tuple[float, float]:
@@ -350,9 +380,19 @@ def token_entropy_stats(logprob_items: list[dict[str, Any]]) -> tuple[float, flo
 
 
 class VLLMBackend:
-    def __init__(self, base_url: str, model: str, jpeg_quality: int = 90) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        s1_base_url: str | None = None,
+        s1_model: str | None = None,
+        jpeg_quality: int = 90,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.s1_base_url = s1_base_url.rstrip("/") if s1_base_url else None
+        self.s1_model = s1_model or None
+        self._dual_model = bool(self.s1_base_url and self.s1_model)
         self.jpeg_quality = jpeg_quality
         self._sessions: dict[str, _VLLMSession] = {}
         self._client = httpx.AsyncClient(
@@ -361,9 +401,21 @@ class VLLMBackend:
             timeout=120.0,
             limits=httpx.Limits(max_connections=256, max_keepalive_connections=128),
         )
+        self._s1_client = (
+            httpx.AsyncClient(
+                base_url=self.s1_base_url,
+                headers={"Authorization": "Bearer EMPTY"},
+                timeout=120.0,
+                limits=httpx.Limits(max_connections=256, max_keepalive_connections=128),
+            )
+            if self._dual_model and self.s1_base_url
+            else None
+        )
 
     async def close(self) -> None:
         await self._client.aclose()
+        if self._s1_client is not None:
+            await self._s1_client.aclose()
 
     def open_session(self, session_id: str, config: SessionConfig) -> None:
         sys_prompt = build_system_prompt(config.action_format, config.os_hint)
@@ -389,6 +441,7 @@ class VLLMBackend:
         cfg = sess.config
         compact = cfg.action_format == "compact"
         revisits = sess.state_tracker.observe(canvas_rgb)
+        step_changed = sess.state_tracker.last_step_changed_frac
 
         escalation_reason = ""
         if sess.pending_error and not cfg.stateless_single_frame:
@@ -397,19 +450,46 @@ class VLLMBackend:
             escalation_reason = f"state_revisit:{revisits}"
         elif sess.last_entropy >= 0.85 and not cfg.stateless_single_frame:
             escalation_reason = f"high_entropy:{sess.last_entropy:.2f}"
-        elif force_thinking:
+        elif force_thinking or (
+            self._dual_model
+            and not cfg.stateless_single_frame
+            and sess.step_count > 0
+            and step_changed >= 0.45
+        ):
             escalation_reason = "transition"
         elif sess.step_count == 0 and not cfg.stateless_single_frame and cfg.os_hint == "macos":
             escalation_reason = "initial_plan"
 
         use_thinking = cfg.thinking or bool(escalation_reason)
+        use_s1_model = self._dual_model and (not use_thinking)
+        active_client = self._s1_client if (use_s1_model and self._s1_client is not None) else self._client
+        active_model = self.s1_model if (use_s1_model and self.s1_model) else self.model
         img_url = await asyncio.to_thread(encode_jpeg_data_url, canvas_rgb, self.jpeg_quality)
 
         env_prefix = f"[{env_state.strip()}]\n" if env_state.strip() else ""
+        appended_user_to_history = False
         if cfg.stateless_single_frame:
             user_suffix = "Emit one compact action." if compact else "Emit one computer_use call."
             prompt_text = f"{env_prefix}Task: {cfg.instruction}\n{user_suffix}"
             request_messages: list[dict[str, Any]] = [
+                {"role": "system", "content": sess.sys_prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": img_url}},
+                        {"type": "text", "text": prompt_text},
+                    ],
+                },
+            ]
+        elif use_s1_model:
+            parts = [f"{env_prefix}Task: {cfg.instruction}"]
+            if sess.recent_actions:
+                parts.append(f"Recent actions: {' -> '.join(sess.recent_actions[-3:])}")
+            if sess.s2_plan_tail:
+                parts.append(f"Current plan: {sess.s2_plan_tail}")
+            parts.append("Emit the next compact action." if compact else "Emit the next computer_use call.")
+            prompt_text = "\n".join(parts)
+            request_messages = [
                 {"role": "system", "content": sess.sys_prompt},
                 {
                     "role": "user",
@@ -443,6 +523,7 @@ class VLLMBackend:
                     ],
                 }
             )
+            appended_user_to_history = True
             request_messages = sess.messages
 
         use_xml_jump = (not compact) and (not use_thinking)
@@ -452,7 +533,7 @@ class VLLMBackend:
             else request_messages
         )
         payload: dict[str, Any] = {
-            "model": self.model,
+            "model": active_model,
             "messages": payload_messages,
             "max_tokens": cfg.max_tokens_think if use_thinking else (32 if compact else cfg.max_tokens_act),
             "temperature": 0.3 if revisits >= 2 else 0.0,
@@ -485,7 +566,7 @@ class VLLMBackend:
         completion_tokens = 0
         cached_tokens = 0
 
-        async with self._client.stream("POST", "/v1/chat/completions", json=payload) as resp:
+        async with active_client.stream("POST", "/v1/chat/completions", json=payload) as resp:
             resp.raise_for_status()
             async for line in resp.aiter_lines():
                 if not line or not line.startswith("data:"):
@@ -539,6 +620,8 @@ class VLLMBackend:
 
         content = "".join(content_parts).strip()
         reasoning = "".join(reasoning_parts).strip()
+        if use_thinking and reasoning:
+            sess.s2_plan_tail = extract_plan_tail(reasoning)
         telemetry: dict[str, Any] = {
             "server_ms": server_ms,
             "ttft_ms": ttft_ms,
@@ -553,19 +636,25 @@ class VLLMBackend:
             "min_top1_prob": min_top1_prob,
             "prompt_text": prompt_text,
             "reasoning": reasoning,
+            "model_used": active_model,
         }
 
         if compact:
             parsed_compact = parse_compact_action(content, cfg.width, cfg.height, frame_id)
             if not cfg.stateless_single_frame:
                 if parsed_compact is not None:
+                    if not appended_user_to_history:
+                        sess.messages.append({"role": "user", "content": f"{env_prefix}[S1 observation]"})
                     assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
                     if reasoning:
                         assistant_msg["reasoning_content"] = reasoning
                     sess.messages.append(assistant_msg)
+                    sess.recent_actions.append(format_action_summary(parsed_compact))
+                    sess.recent_actions = sess.recent_actions[-3:]
                     sess.step_count += 1
                 else:
-                    sess.messages.pop()
+                    if appended_user_to_history:
+                        sess.messages.pop()
                     sess.pending_error = (
                         "Previous response ended without a valid compact action. "
                         "Keep reasoning brief and output one compact action."
@@ -600,8 +689,16 @@ class VLLMBackend:
         if parsed_args is None and not raw_error:
             raw_error = f"missing_tool_call:{content[:120]}"
 
+        base = (
+            parse_action_args(parsed_args, cfg.width, cfg.height, frame_id)
+            if parsed_args is not None
+            else ActionResult(frame_id=frame_id, action="wait", raw_error=raw_error)
+        )
+
         if not cfg.stateless_single_frame:
             if parsed_args is not None:
+                if not appended_user_to_history:
+                    sess.messages.append({"role": "user", "content": f"{env_prefix}[S1 observation]"})
                 assistant_msg = {
                     "role": "assistant",
                     "content": "",
@@ -627,8 +724,11 @@ class VLLMBackend:
                         "content": f"Executed {parsed_args.get('action')}.",
                     }
                 )
+                sess.recent_actions.append(format_action_summary(base))
+                sess.recent_actions = sess.recent_actions[-3:]
             else:
-                sess.messages.pop()
+                if appended_user_to_history:
+                    sess.messages.pop()
                 sess.pending_error = (
                     f"Previous response failed ({raw_error or 'missing tool call'}). "
                     "Keep reasoning brief and emit one valid computer_use tool call."
@@ -636,11 +736,6 @@ class VLLMBackend:
 
         if parsed_args is not None or cfg.stateless_single_frame:
             sess.step_count += 1
-        base = (
-            parse_action_args(parsed_args, cfg.width, cfg.height, frame_id)
-            if parsed_args is not None
-            else ActionResult(frame_id=frame_id, action="wait", raw_error=raw_error)
-        )
         return replace(base, raw_output=raw_tool_str or content, **telemetry)
 
 

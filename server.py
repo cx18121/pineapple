@@ -138,13 +138,20 @@ def main() -> None:
     parser.add_argument("--backend", choices=["vllm", "mock"], default="vllm")
     parser.add_argument("--vllm-url", default="http://127.0.0.1:8000")
     parser.add_argument("--model", default="Qwen/Qwen3.5-35B-A3B-FP8")
+    parser.add_argument("--s1-vllm-url", default=None)
+    parser.add_argument("--s1-model", default=None)
     args = parser.parse_args()
 
     backend: SessionBackend
     if args.backend == "mock":
         backend = MockTargetBackend()
     else:
-        backend = VLLMBackend(base_url=args.vllm_url, model=args.model)
+        backend = VLLMBackend(
+            base_url=args.vllm_url,
+            model=args.model,
+            s1_base_url=args.s1_vllm_url,
+            s1_model=args.s1_model,
+        )
 
     asyncio.run(run_server(args.host, args.port, backend))
 

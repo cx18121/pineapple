@@ -206,6 +206,7 @@ class VisualStateTracker:
         self.max_peak_delta = max_peak_delta
         self.window = window
         self.history: list[np.ndarray] = []
+        self.last_step_changed_frac: float = 1.0
 
     def _same_state(self, a: np.ndarray, b: np.ndarray) -> bool:
         if a.shape != b.shape:
@@ -216,6 +217,10 @@ class VisualStateTracker:
 
     def observe(self, rgb: np.ndarray) -> int:
         grid = tile_luma_grid(rgb, tile_size=self.tile_size)
+        if self.history and self.history[-1].shape == grid.shape:
+            self.last_step_changed_frac = float((np.abs(grid - self.history[-1]) >= self.tile_delta_threshold).mean())
+        else:
+            self.last_step_changed_frac = 1.0
         revisits = sum(1 for prev in self.history[-self.window:] if self._same_state(grid, prev))
         self.history.append(grid)
         return revisits
