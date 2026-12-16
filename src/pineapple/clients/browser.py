@@ -450,13 +450,19 @@ class CDPBrowser:
                 if not self._pending_net:
                     self._settled_event.set()
         if waited:
-            await self.send(
-                "Runtime.evaluate",
-                {
-                    "expression": "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
-                    "awaitPromise": True,
-                },
-            )
+            try:
+                await asyncio.wait_for(
+                    self.send(
+                        "Runtime.evaluate",
+                        {
+                            "expression": "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
+                            "awaitPromise": True,
+                        },
+                    ),
+                    timeout=1.0,
+                )
+            except Exception:
+                pass
         return waited
 
     async def _capture_screenshot_fallback(self) -> np.ndarray:
@@ -780,6 +786,8 @@ class CDPBrowser:
                         await self._dispatch_single_key(part)
         elif kind == "scroll":
             dy = int(act.get("scroll_dy", 0))
+            if 0 < abs(dy) <= 20:
+                dy *= 40
             await self.send("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": x or 640, "y": y or 360, "deltaX": 0, "deltaY": -dy})
             await asyncio.sleep(0.05)
         elif kind == "wait":

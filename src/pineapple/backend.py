@@ -48,7 +48,7 @@ def build_computer_use_tool(os_hint: str) -> dict[str, Any]:
         "replace": {"type": "boolean"},
         "submit": {"type": "boolean", "description": "If true on type, press Enter immediately after typing."},
         "keys": {"type": "array", "items": {"type": "string"}},
-        "pixels": {"type": "number", "description": "Scroll delta: negative scrolls down, positive scrolls up."},
+        "pixels": {"type": "number", "description": "Scroll delta in pixels (e.g. -500 scrolls down half a page, 500 scrolls up)."},
         "status": {"type": "string", "enum": ["success", "failure"]},
         "result": {"type": "string", "description": "Optional final answer or extracted data to return when calling terminate."},
     }
