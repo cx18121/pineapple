@@ -8,7 +8,7 @@ import uuid
 import numpy as np
 import websockets
 
-from backend import MockTargetBackend, SessionBackend, SessionConfig, VLLMBackend
+from backend import MockTargetBackend, SessionBackend, SessionConfig, UIMateBackend, VLLMBackend
 from protocol import (
     FullFramePacket,
     MSG_ACTION,
@@ -135,7 +135,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--backend", choices=["vllm", "mock"], default="vllm")
+    parser.add_argument("--backend", choices=["vllm", "ui-mate", "mock"], default="vllm")
     parser.add_argument("--vllm-url", default="http://127.0.0.1:8000")
     parser.add_argument("--model", default="Qwen/Qwen3.5-35B-A3B-FP8")
     parser.add_argument("--s1-vllm-url", default=None)
@@ -146,6 +146,8 @@ def main() -> None:
     backend: SessionBackend
     if args.backend == "mock":
         backend = MockTargetBackend()
+    elif args.backend == "ui-mate":
+        backend = UIMateBackend(base_url=args.vllm_url, model=args.model)
     else:
         backend = VLLMBackend(
             base_url=args.vllm_url,

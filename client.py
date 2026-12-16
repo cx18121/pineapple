@@ -535,6 +535,9 @@ class CDPBrowser:
             await asyncio.sleep(0.05)
         elif kind == "wait":
             await asyncio.sleep(0.15)
+        for sub in act.get("extra_actions") or []:
+            await asyncio.sleep(0.03)
+            await self.execute_action({**sub, "extra_actions": []})
         return (time.perf_counter() - t0) * 1000.0
 
 

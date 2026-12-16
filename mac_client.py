@@ -238,6 +238,11 @@ class MacDesktop:
             self._write_cmd(f"SCROLL {lx} {ly} {dy}")
             self._read_line()
             moved_to = (lx, ly)
+        for sub in act.get("extra_actions") or []:
+            time.sleep(0.04)
+            sub_moved, _ = self.execute_action({**sub, "extra_actions": []})
+            if sub_moved is not None:
+                moved_to = sub_moved
         return moved_to, (time.perf_counter() - t0) * 1000.0
 
 
