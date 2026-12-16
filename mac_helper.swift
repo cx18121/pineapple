@@ -314,7 +314,8 @@ func postText(_ text: String, replace: Bool = false) {
         postKey(51)
         usleep(20_000)
     }
-    let needsPaste = text.count > 40 || text.contains("\n") || !text.allSatisfy({ $0.isASCII })
+    guard !text.isEmpty else { return }
+    let needsPaste = text.count >= 2 || text.contains("\n") || !text.allSatisfy({ $0.isASCII })
     if needsPaste {
         postTextViaClipboard(text)
     } else {

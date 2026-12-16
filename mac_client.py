@@ -223,6 +223,7 @@ class MacDesktop:
             self._write_cmd(f"{cmd} {lx} {ly} {b64}")
             self._read_line()
             if act.get("submit"):
+                time.sleep(0.06)
                 self._write_cmd("KEY enter")
                 self._read_line()
             moved_to = (lx, ly)
@@ -232,6 +233,7 @@ class MacDesktop:
             self._write_cmd(f"{cmd} {b64}")
             self._read_line()
             if act.get("submit"):
+                time.sleep(0.06)
                 self._write_cmd("KEY enter")
                 self._read_line()
         elif kind == "open_app":
@@ -250,11 +252,13 @@ class MacDesktop:
             self._write_cmd(f"SCROLL {lx} {ly} {dy}")
             self._read_line()
             moved_to = (lx, ly)
+        prev_kind = kind
         for sub in act.get("extra_actions") or []:
-            time.sleep(0.04)
+            time.sleep(0.22 if prev_kind in ("open_app", "key") else 0.08)
             sub_moved, _ = self.execute_action({**sub, "extra_actions": []})
             if sub_moved is not None:
                 moved_to = sub_moved
+            prev_kind = str(sub.get("action", ""))
         return moved_to, (time.perf_counter() - t0) * 1000.0
 
 

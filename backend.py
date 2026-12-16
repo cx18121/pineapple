@@ -273,6 +273,14 @@ def parse_compact_action(text: str, width: int, height: int, frame_id: int) -> A
     return None
 
 
+def _as_bool(v: Any) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "1", "yes")
+    return bool(v)
+
+
 def parse_action_args(
     args: dict[str, Any],
     width: int,
@@ -294,8 +302,8 @@ def parse_action_args(
     if act == "type" and has_coord:
         act = "type_at"
     text = str(args.get("text") or "").replace("\\n", "\n")
-    replace_flag = bool(args.get("replace", False))
-    submit_flag = bool(args.get("submit", False))
+    replace_flag = _as_bool(args.get("replace", False))
+    submit_flag = _as_bool(args.get("submit", False))
     app_name = str(args.get("app") or (text if act == "open_app" else "")).strip()
     keys = args.get("keys")
     key = "+".join(str(k) for k in keys) if isinstance(keys, list) else str(keys or "")
@@ -498,7 +506,7 @@ class VLLMBackend:
             escalation_reason = "parse_recovery"
         elif sess.repeat_streak >= 2 and not cfg.stateless_single_frame:
             escalation_reason = f"action_repeat:{sess.repeat_streak}"
-        elif revisits >= 1 and not cfg.stateless_single_frame:
+        elif revisits >= 2 and not cfg.stateless_single_frame:
             escalation_reason = f"state_revisit:{revisits}"
         elif sess.last_entropy >= self.s1_entropy_threshold and not cfg.stateless_single_frame:
             escalation_reason = f"high_entropy:{sess.last_entropy:.2f}"
@@ -557,7 +565,7 @@ class VLLMBackend:
                 prompt_text = f"{env_prefix}Task: {cfg.instruction}"
             elif sess.repeat_streak >= 2:
                 alt_hint = (
-                    " (for example Cmd+Space to switch/launch apps, or a different control)"
+                    " (for example open_app to switch/launch apps, or a different control)"
                     if cfg.os_hint == "macos"
                     else " (click a different control, scroll, or use a keyboard shortcut)"
                 )
@@ -566,10 +574,11 @@ class VLLMBackend:
                     f"{sess.repeat_streak} times in a row without advancing the task. "
                     f"Do NOT repeat that action; pick a different strategy{alt_hint}."
                 )
-            elif revisits >= 1:
+            elif revisits >= 2:
                 prompt_text = (
-                    f"{env_prefix}Visual state revisited ({revisits} prior matches): recent actions produced no net forward progress. "
-                    "Diagnose why from the current screen and switch to a different strategy."
+                    f"{env_prefix}Screen appears unchanged after {sess.last_action_summary or 'the last action'} "
+                    f"({revisits} prior matches). Verify whether the screen already reflects your action "
+                    "(such as a moved cursor or loading tab) before changing strategy."
                 )
             else:
                 base_next = "Next action." if compact else "Current screen. Emit the next computer_use call."
