@@ -529,7 +529,7 @@ class CDPBrowser:
                 await self.send("Input.dispatchKeyEvent", ev_up)
         elif kind == "scroll":
             dy = int(act.get("scroll_dy", 0))
-            await self.send("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": x or 640, "y": y or 360, "deltaX": 0, "deltaY": dy})
+            await self.send("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": x or 640, "y": y or 360, "deltaX": 0, "deltaY": -dy})
             await asyncio.sleep(0.05)
         elif kind == "wait":
             await asyncio.sleep(0.15)

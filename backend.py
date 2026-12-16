@@ -55,7 +55,7 @@ COMPUTER_USE_TOOL: dict[str, Any] = {
                 "text": {"type": "string"},
                 "replace": {"type": "boolean"},
                 "keys": {"type": "array", "items": {"type": "string"}},
-                "pixels": {"type": "number"},
+                "pixels": {"type": "number", "description": "Scroll delta: negative scrolls down, positive scrolls up."},
                 "status": {"type": "string", "enum": ["success", "failure"]},
             },
             "required": ["action"],

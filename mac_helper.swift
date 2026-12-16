@@ -198,7 +198,7 @@ func postDrag(x1: Double, y1: Double, x2: Double, y2: Double) {
 
 func postScroll(x: Double, y: Double, dy: Int32) {
     postHover(x: x, y: y)
-    if let ev = CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 1, wheel1: -dy, wheel2: 0, wheel3: 0) {
+    if let ev = CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 1, wheel1: dy, wheel2: 0, wheel3: 0) {
         ev.flags = []
         ev.post(tap: .cghidEventTap)
     }
