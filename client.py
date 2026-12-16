@@ -317,7 +317,13 @@ class CDPBrowser:
             " const pct = maxS > 0 ? Math.round((window.scrollY / maxS) * 100) : 0;"
             " const ae = document.activeElement;"
             " const tag = ae ? (ae.tagName.toLowerCase() + (ae.id ? '#' + ae.id : '')) : 'none';"
-            " return {path: location.pathname || location.href, scroll_pct: pct, scrollable: maxS > 20, focus: tag};"
+            " let sel = null;"
+            " if (ae && ae.tagName === 'SELECT') {"
+            "   const opts = Array.from(ae.options).map(o => o.text.trim()).slice(0, 12);"
+            "   const cur = ae.options[ae.selectedIndex] ? ae.options[ae.selectedIndex].text.trim() : '';"
+            "   sel = {current: cur, options: opts};"
+            " }"
+            " return {path: location.pathname || location.href, scroll_pct: pct, scrollable: maxS > 20, focus: tag, select: sel};"
             "})()"
         ) or {}
         parts = [f"URL: {info.get('path', '')}"]
@@ -330,7 +336,12 @@ class CDPBrowser:
             parts.append(f"Tabs: {' | '.join(tab_bits)} (switch: ctrl+tab)")
         if info.get("scrollable"):
             parts.append(f"Scroll: {info.get('scroll_pct', 0)}%")
-        parts.append(f"Focus: {info.get('focus', 'body')}")
+        focus_str = str(info.get("focus", "body"))
+        sel_info = info.get("select")
+        if isinstance(sel_info, dict) and sel_info.get("options"):
+            opts_str = ", ".join(str(o) for o in sel_info["options"])
+            focus_str += f" [current: {sel_info.get('current', '')} | options: {opts_str}]"
+        parts.append(f"Focus: {focus_str}")
         return " | ".join(parts)
 
     async def close(self) -> None:
@@ -520,12 +531,142 @@ class CDPBrowser:
             {"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8},
         )
 
-    async def execute_action(self, act: dict[str, Any]) -> float:
+    async def _try_select_by_text(self, text: str) -> bool:
+        if not text:
+            return False
+        res = await self.evaluate_json(
+            f"((q) => {{"
+            f" const ae = document.activeElement;"
+            f" if (!ae || ae.tagName !== 'SELECT') return false;"
+            f" const ql = q.trim().toLowerCase();"
+            f" const opts = Array.from(ae.options);"
+            f" let idx = opts.findIndex(o => o.text.trim().toLowerCase() === ql || o.value.trim().toLowerCase() === ql);"
+            f" if (idx < 0) idx = opts.findIndex(o => o.text.trim().toLowerCase().includes(ql));"
+            f" if (idx < 0) return false;"
+            f" const nextVal = opts[idx].value;"
+            f" const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');"
+            f" if (desc && desc.set) desc.set.call(ae, nextVal); else ae.selectedIndex = idx;"
+            f" ae.dispatchEvent(new Event('input', {{bubbles: true}}));"
+            f" ae.dispatchEvent(new Event('change', {{bubbles: true}}));"
+            f" return true;"
+            f"}})({json.dumps(text)})"
+        )
+        return bool(res)
+
+    async def _try_select_by_key(self, token: str) -> bool:
+        tl = token.strip().lower()
+        if not tl:
+            return False
+        res = await self.evaluate_json(
+            f"((k) => {{"
+            f" const ae = document.activeElement;"
+            f" if (!ae || ae.tagName !== 'SELECT') return false;"
+            f" const n = ae.options.length; if (!n) return false;"
+            f" const selId = ae.id, selName = ae.name, selCls = ae.className;"
+            f" let idx = ae.selectedIndex;"
+            f" if (k === 'down' || k === 'arrowdown') idx = Math.min(n - 1, idx + 1);"
+            f" else if (k === 'up' || k === 'arrowup') idx = Math.max(0, idx - 1);"
+            f" else if (k === 'home') idx = 0;"
+            f" else if (k === 'end') idx = n - 1;"
+            f" else if (k.length === 1) {{"
+            f"   let found = -1;"
+            f"   for (let off = 1; off <= n; off++) {{"
+            f"     const j = (Math.max(0, idx) + off) % n;"
+            f"     if (ae.options[j].text.trim().toLowerCase().startsWith(k)) {{ found = j; break; }}"
+            f"   }}"
+            f"   if (found < 0) return false;"
+            f"   idx = found;"
+            f" }} else return false;"
+            f" if (idx !== ae.selectedIndex) {{"
+            f"   const nextVal = ae.options[idx].value;"
+            f"   const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');"
+            f"   if (desc && desc.set) desc.set.call(ae, nextVal); else ae.selectedIndex = idx;"
+            f"   ae.dispatchEvent(new Event('input', {{bubbles: true}}));"
+            f"   ae.dispatchEvent(new Event('change', {{bubbles: true}}));"
+            f"   if (document.activeElement !== ae) {{"
+            f"     const next = ae.isConnected ? ae : ("
+            f"       (selId && document.getElementById(selId)) ||"
+            f"       (selName && document.querySelector(`select[name=\"${{selName}}\"]`)) ||"
+            f"       (selCls && Array.from(document.querySelectorAll('select')).find(s => s.className === selCls))"
+            f"     );"
+            f"     if (next) next.focus();"
+            f"   }}"
+            f" }}"
+            f" return true;"
+            f"}})({json.dumps(tl)})"
+        )
+        return bool(res)
+
+    async def _dispatch_single_key(self, token: str, modifiers: int = 0) -> None:
+        raw = token.strip()
+        if not raw:
+            return
+        if modifiers == 0 and await self._try_select_by_key(raw):
+            return
+        tl = raw.lower()
+        vk_map: dict[str, tuple[str, str, int, str]] = {
+            "return": ("Enter", "Enter", 13, "\r"),
+            "enter": ("Enter", "Enter", 13, "\r"),
+            "escape": ("Escape", "Escape", 27, ""),
+            "esc": ("Escape", "Escape", 27, ""),
+            "tab": ("Tab", "Tab", 9, ""),
+            "space": (" ", "Space", 32, " "),
+            " ": (" ", "Space", 32, " "),
+            "backspace": ("Backspace", "Backspace", 8, ""),
+            "delete": ("Delete", "Delete", 46, ""),
+            "pagedown": ("PageDown", "PageDown", 34, ""),
+            "pageup": ("PageUp", "PageUp", 33, ""),
+            "home": ("Home", "Home", 36, ""),
+            "end": ("End", "End", 35, ""),
+            "down": ("ArrowDown", "ArrowDown", 40, ""),
+            "arrowdown": ("ArrowDown", "ArrowDown", 40, ""),
+            "up": ("ArrowUp", "ArrowUp", 38, ""),
+            "arrowup": ("ArrowUp", "ArrowUp", 38, ""),
+            "left": ("ArrowLeft", "ArrowLeft", 37, ""),
+            "arrowleft": ("ArrowLeft", "ArrowLeft", 37, ""),
+            "right": ("ArrowRight", "ArrowRight", 39, ""),
+            "arrowright": ("ArrowRight", "ArrowRight", 39, ""),
+        }
+        if tl in vk_map:
+            k_name, k_code, vk, txt = vk_map[tl]
+        elif len(raw) == 1:
+            k_name = raw
+            k_code = f"Key{raw.upper()}" if raw.isalpha() else (f"Digit{raw}" if raw.isdigit() else raw)
+            vk = ord(raw.upper()) if raw.isascii() else 0
+            txt = raw if modifiers in (0, 8) else ""
+        else:
+            k_name, k_code, vk, txt = raw, raw, 0, ""
+
+        ev_down: dict[str, Any] = {"type": "keyDown", "key": k_name, "code": k_code, "modifiers": modifiers}
+        ev_up: dict[str, Any] = {"type": "keyUp", "key": k_name, "code": k_code, "modifiers": modifiers}
+        if vk:
+            ev_down["windowsVirtualKeyCode"] = vk
+            ev_up["windowsVirtualKeyCode"] = vk
+        if txt:
+            ev_down["text"] = txt
+            ev_down["unmodifiedText"] = txt
+        await self.send("Input.dispatchKeyEvent", ev_down)
+        await self.send("Input.dispatchKeyEvent", ev_up)
+
+    async def _attach_new_popup_if_any(self, before_tabs: set[str]) -> bool:
+        pages = self._list_page_targets()
+        new_pages = [p for p in pages if str(p["id"]) not in before_tabs]
+        if not new_pages:
+            return False
+        target = new_pages[-1]
+        tid = str(target["id"])
+        await self.send("Target.activateTarget", {"targetId": tid})
+        await self._attach_target(tid, str(target["webSocketDebuggerUrl"]), page_url=str(target.get("url", "")))
+        await self.wait_cdp_settled(timeout_s=2.0)
+        return True
+
+    async def execute_action(self, act: dict[str, Any], check_popups: bool = True) -> float:
         t0 = time.perf_counter()
         kind = str(act.get("action", "wait"))
         if kind != "wait":
             self._min_capture_seq = self._frame_seq
             self._frame_event.clear()
+        before_tabs = set(self._tab_order) if (check_popups and kind in ("left_click", "double_click", "key", "type", "type_at")) else set()
         x = int(act.get("x", 0))
         y = int(act.get("y", 0))
         if kind in ("left_click", "double_click", "right_click"):
@@ -577,23 +718,32 @@ class CDPBrowser:
                 self.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}),
                 self.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}),
             )
-            if act.get("replace"):
-                await self._select_all_and_clear()
             text = str(act.get("text", ""))
-            if text:
-                await self.send("Input.insertText", {"text": text})
-            if act.get("submit"):
-                await self.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
-                await self.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+            if not await self._try_select_by_text(text):
+                if act.get("replace"):
+                    await self._select_all_and_clear()
+                if text:
+                    await self.send("Input.insertText", {"text": text})
+                if act.get("submit"):
+                    await self._dispatch_single_key("Enter")
         elif kind == "type":
-            if act.get("replace"):
-                await self._select_all_and_clear()
             text = str(act.get("text", ""))
-            if text:
-                await self.send("Input.insertText", {"text": text})
-            if act.get("submit"):
-                await self.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
-                await self.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
+            if not await self._try_select_by_text(text):
+                if act.get("replace"):
+                    await self._select_all_and_clear()
+                if text:
+                    await self.send("Input.insertText", {"text": text})
+                if act.get("submit"):
+                    await self._dispatch_single_key("Enter")
+        elif kind == "goto":
+            raw_url = str(act.get("url") or act.get("text") or "").strip()
+            if raw_url:
+                if "://" not in raw_url:
+                    raw_url = f"https://{raw_url}"
+                await self.navigate(raw_url)
+        elif kind == "go_back":
+            await self.evaluate_json("history.back()")
+            await self.wait_cdp_settled(timeout_s=2.0)
         elif kind == "key":
             raw_key = str(act.get("key", "")).strip()
             combo = raw_key.lower()
@@ -613,36 +763,32 @@ class CDPBrowser:
                     {"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65},
                 )
             elif raw_key:
-                vk_map = {
-                    "return": ("Enter", "Enter", 13),
-                    "enter": ("Enter", "Enter", 13),
-                    "escape": ("Escape", "Escape", 27),
-                    "esc": ("Escape", "Escape", 27),
-                    "tab": ("Tab", "Tab", 9),
-                    "backspace": ("Backspace", "Backspace", 8),
-                    "delete": ("Delete", "Delete", 46),
-                    "pagedown": ("PageDown", "PageDown", 34),
-                    "pageup": ("PageUp", "PageUp", 33),
-                    "down": ("ArrowDown", "ArrowDown", 40),
-                    "up": ("ArrowUp", "ArrowUp", 38),
+                mod_bits = {
+                    "alt": 1, "opt": 1, "option": 1,
+                    "ctrl": 2, "control": 2,
+                    "meta": 4, "cmd": 4, "command": 4, "super": 4,
+                    "shift": 8,
                 }
-                k_name, k_code, vk = vk_map.get(combo, (raw_key, raw_key, 0))
-                ev_down: dict[str, Any] = {"type": "keyDown", "key": k_name, "code": k_code}
-                ev_up: dict[str, Any] = {"type": "keyUp", "key": k_name, "code": k_code}
-                if vk:
-                    ev_down["windowsVirtualKeyCode"] = vk
-                    ev_up["windowsVirtualKeyCode"] = vk
-                await self.send("Input.dispatchKeyEvent", ev_down)
-                await self.send("Input.dispatchKeyEvent", ev_up)
+                parts = [p.strip() for p in raw_key.split("+") if p.strip()]
+                if len(parts) > 1 and all(p.lower() in mod_bits for p in parts[:-1]):
+                    mask = 0
+                    for p in parts[:-1]:
+                        mask |= mod_bits[p.lower()]
+                    await self._dispatch_single_key(parts[-1], modifiers=mask)
+                else:
+                    for part in parts:
+                        await self._dispatch_single_key(part)
         elif kind == "scroll":
             dy = int(act.get("scroll_dy", 0))
             await self.send("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": x or 640, "y": y or 360, "deltaX": 0, "deltaY": -dy})
             await asyncio.sleep(0.05)
         elif kind == "wait":
             await asyncio.sleep(0.15)
+        if before_tabs:
+            await self._attach_new_popup_if_any(before_tabs)
         for sub in act.get("extra_actions") or []:
             await asyncio.sleep(0.03)
-            await self.execute_action({**sub, "extra_actions": []})
+            await self.execute_action({**sub, "extra_actions": []}, check_popups=check_popups)
         return (time.perf_counter() - t0) * 1000.0
 
 
@@ -687,6 +833,7 @@ async def run_stream_benchmark(
             s2_steps = 0
             preemptions = 0
             next_frame_id = 0
+            final_result = ""
             cap_ms_list: list[float] = []
             diff_pack_ms_list: list[float] = []
             wire_server_ms_list: list[float] = []
@@ -824,9 +971,14 @@ async def run_stream_benchmark(
 
                 exec_ms = 0.0
                 if not act.get("done"):
-                    exec_ms = await browser.execute_action(act)
+                    exec_ms = await browser.execute_action(
+                        act,
+                        check_popups=(args.task != "moving_target" and not args.stateless),
+                    )
                     exec_ms_list.append(exec_ms)
                     await asyncio.sleep(0.005)
+                elif act.get("result"):
+                    final_result = str(act.get("result"))
 
                 step_ms = (time.perf_counter() - s0) * 1000.0
                 e2e_step_ms_list.append(step_ms)
@@ -904,6 +1056,7 @@ async def run_stream_benchmark(
                 "s1_steps": s1_steps,
                 "s2_steps": s2_steps,
                 "preemptions": preemptions,
+                "result": final_result,
                 "wall_s": round(wall_s, 3),
                 "bytes_sent_kb": round(bytes_sent / 1024.0, 1),
                 "tile_delta_packets": tile_delta_packets,

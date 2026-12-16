@@ -50,10 +50,15 @@ def build_computer_use_tool(os_hint: str) -> dict[str, Any]:
         "keys": {"type": "array", "items": {"type": "string"}},
         "pixels": {"type": "number", "description": "Scroll delta: negative scrolls down, positive scrolls up."},
         "status": {"type": "string", "enum": ["success", "failure"]},
+        "result": {"type": "string", "description": "Optional final answer or extracted data to return when calling terminate."},
     }
     if os_hint == "macos":
         actions.insert(-2, "open_app")
         props["app"] = {"type": "string", "description": "macOS app name to focus or launch directly (e.g. Helium, Notes, Spotify)."}
+    else:
+        actions.insert(-2, "goto")
+        actions.insert(-2, "go_back")
+        props["url"] = {"type": "string", "description": "URL to navigate to directly with action='goto'."}
     return {
         "type": "function",
         "function": {
@@ -151,10 +156,12 @@ class ActionResult:
     replace: bool = False
     submit: bool = False
     app: str = ""
+    url: str = ""
     key: str = ""
     scroll_dy: int = 0
     done: bool = False
     status: str = ""
+    result: str = ""
     server_ms: float = 0.0
     ttft_ms: float = 0.0
     decode_ms: float = 0.0
@@ -305,11 +312,13 @@ def parse_action_args(
     replace_flag = _as_bool(args.get("replace", False))
     submit_flag = _as_bool(args.get("submit", False))
     app_name = str(args.get("app") or (text if act == "open_app" else "")).strip()
+    url_val = str(args.get("url") or (text if act == "goto" else "")).strip()
     keys = args.get("keys")
     key = "+".join(str(k) for k in keys) if isinstance(keys, list) else str(keys or "")
     scroll_dy = int(round(float(args.get("pixels") or 0)))
     done = act == "terminate"
     status = str(args.get("status") or ("success" if done else ""))
+    result_text = str(args.get("result") or (text if done else "")).strip()
     return ActionResult(
         frame_id=frame_id,
         action=act,
@@ -325,10 +334,12 @@ def parse_action_args(
         replace=replace_flag,
         submit=submit_flag,
         app=app_name,
+        url=url_val,
         key=key,
         scroll_dy=scroll_dy,
         done=done,
         status=status,
+        result=result_text,
     )
 
 
@@ -368,6 +379,8 @@ def format_action_summary(res: ActionResult) -> str:
         return f"type({res.text[:32]!r}{rep})"
     if res.action == "open_app":
         return f"open_app({res.app!r})"
+    if res.action == "goto":
+        return f"goto({res.url[:48]!r})"
     if res.action == "key":
         return f"key({res.key})"
     if res.action == "scroll":
@@ -384,6 +397,8 @@ def action_signature(res: ActionResult) -> tuple[Any, ...]:
         return (res.action, res.norm_x // 12, res.norm_y // 12, res.text)
     if res.action == "open_app":
         return ("open_app", res.app.lower())
+    if res.action == "goto":
+        return ("goto", res.url.lower())
     if res.action == "key":
         return (res.action, res.key.lower())
     if res.action == "scroll":

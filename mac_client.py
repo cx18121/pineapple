@@ -315,6 +315,7 @@ async def run_mac_session(args: argparse.Namespace) -> dict[str, Any]:
             s2_steps = 0
             preemptions = 0
             next_frame_id = 0
+            final_result = ""
             cap_ms_list: list[float] = []
             wire_ms_list: list[float] = []
             ttft_ms_list: list[float] = []
@@ -541,6 +542,8 @@ async def run_mac_session(args: argparse.Namespace) -> dict[str, Any]:
                     trace_f.flush()
 
                     if act.get("done"):
+                        if act.get("result"):
+                            final_result = str(act.get("result"))
                         break
                     if args.dry_run:
                         await asyncio.sleep(0.2)
@@ -556,6 +559,7 @@ async def run_mac_session(args: argparse.Namespace) -> dict[str, Any]:
                 "s1_steps": s1_steps,
                 "s2_steps": s2_steps,
                 "preemptions": preemptions,
+                "result": final_result,
                 "bytes_sent_kb": round(bytes_sent / 1024.0, 1),
                 "capture_p50_ms": round(statistics.median(cap_ms_list), 2) if cap_ms_list else 0.0,
                 "wire_plus_gpu_p50_ms": round(statistics.median(wire_ms_list), 2) if wire_ms_list else 0.0,
