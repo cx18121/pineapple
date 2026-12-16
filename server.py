@@ -39,9 +39,14 @@ class PineappleServer:
         pending_event = asyncio.Event()
         stop_event = asyncio.Event()
         active_task: asyncio.Task[None] | None = None
+        active_step: asyncio.Task[Any] | None = None
+
+        def cancel_active_step() -> None:
+            if active_step is not None and not active_step.done():
+                active_step.cancel()
 
         async def worker() -> None:
-            nonlocal pending
+            nonlocal pending, active_step
             while not stop_event.is_set():
                 await pending_event.wait()
                 if stop_event.is_set():
@@ -52,13 +57,23 @@ class PineappleServer:
                 if item is None:
                     continue
                 frame_rgb, frame_id, force_think, env_text = item
-                result = await self.backend.step(
-                    session_id,
-                    frame_rgb,
-                    frame_id,
-                    force_think,
-                    env_state=env_text,
+                active_step = asyncio.create_task(
+                    self.backend.step(
+                        session_id,
+                        frame_rgb,
+                        frame_id,
+                        force_think,
+                        env_state=env_text,
+                    )
                 )
+                try:
+                    result = await active_step
+                except asyncio.CancelledError:
+                    if stop_event.is_set():
+                        break
+                    continue
+                finally:
+                    active_step = None
                 if not stop_event.is_set():
                     await ws.send(pack_json_msg(MSG_ACTION, result.to_dict()))
 
@@ -90,19 +105,23 @@ class PineappleServer:
                     assert config is not None
                     canvas = decode_full_frame(payload)
                     pending = (canvas.copy(), payload.frame_id, payload.force_thinking, latest_env_state)
+                    cancel_active_step()
                     pending_event.set()
                 elif msg_type == MSG_TILE_DELTA:
                     assert isinstance(payload, TileDeltaPacket)
                     assert canvas is not None and config is not None
                     apply_tile_delta(canvas, payload)
                     pending = (canvas.copy(), payload.frame_id, payload.force_thinking, latest_env_state)
+                    cancel_active_step()
                     pending_event.set()
                 elif msg_type == MSG_INTERRUPT:
                     pending = None
+                    cancel_active_step()
         except websockets.ConnectionClosed:
             pass
         finally:
             stop_event.set()
+            cancel_active_step()
             pending_event.set()
             if active_task is not None:
                 active_task.cancel()

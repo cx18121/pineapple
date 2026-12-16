@@ -215,14 +215,22 @@ class VisualStateTracker:
         changed_frac = float((diff >= self.tile_delta_threshold).mean())
         return changed_frac <= self.max_changed_frac and float(diff.max()) < self.max_peak_delta
 
-    def observe(self, rgb: np.ndarray) -> int:
+    def peek(self, rgb: np.ndarray) -> tuple[int, float, np.ndarray]:
         grid = tile_luma_grid(rgb, tile_size=self.tile_size)
         if self.history and self.history[-1].shape == grid.shape:
-            self.last_step_changed_frac = float((np.abs(grid - self.history[-1]) >= self.tile_delta_threshold).mean())
+            step_changed = float((np.abs(grid - self.history[-1]) >= self.tile_delta_threshold).mean())
         else:
-            self.last_step_changed_frac = 1.0
+            step_changed = 1.0
         revisits = sum(1 for prev in self.history[-self.window:] if self._same_state(grid, prev))
+        return revisits, step_changed, grid
+
+    def commit(self, grid: np.ndarray, step_changed: float) -> None:
+        self.last_step_changed_frac = step_changed
         self.history.append(grid)
+
+    def observe(self, rgb: np.ndarray) -> int:
+        revisits, step_changed, grid = self.peek(rgb)
+        self.commit(grid, step_changed)
         return revisits
 
 

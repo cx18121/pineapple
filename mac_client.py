@@ -313,6 +313,8 @@ async def run_mac_session(args: argparse.Namespace) -> dict[str, Any]:
             bytes_sent = 0
             s1_steps = 0
             s2_steps = 0
+            preemptions = 0
+            next_frame_id = 0
             cap_ms_list: list[float] = []
             wire_ms_list: list[float] = []
             ttft_ms_list: list[float] = []
@@ -371,8 +373,10 @@ async def run_mac_session(args: argparse.Namespace) -> dict[str, Any]:
                     )
 
                     d0 = time.perf_counter()
+                    frame_id = next_frame_id
+                    next_frame_id += 1
                     pkt, pkt_kind = pack_frame(
-                        step_idx,
+                        frame_id,
                         prev_rgb is None,
                         rgb,
                         coords,
@@ -387,8 +391,75 @@ async def run_mac_session(args: argparse.Namespace) -> dict[str, Any]:
 
                     r0 = time.perf_counter()
                     await ws.send(pkt)
-                    resp_type, act = unpack_msg(bytes(await ws.recv()))
-                    assert resp_type == MSG_ACTION
+                    preempts_this_step = 0
+                    act: dict[str, Any] | None = None
+                    recv_task: asyncio.Task[Any] = asyncio.create_task(ws.recv())
+                    try:
+                        while True:
+                            done_set, _ = await asyncio.wait({recv_task}, timeout=0.06)
+                            if recv_task in done_set:
+                                resp_type, cand = unpack_msg(bytes(recv_task.result()))
+                                assert resp_type == MSG_ACTION
+                                if int(cand.get("frame_id", frame_id)) == frame_id:
+                                    act = cand
+                                    break
+                                recv_task = asyncio.create_task(ws.recv())
+                                continue
+                            if not args.dry_run and desktop.abort_status().get("aborted"):
+                                await ws.send(pack_json_msg(MSG_INTERRUPT, {}))
+                                aborted_by_user = True
+                                print("[abort] Cmd+Shift+. pressed mid-turn -> stopping.", flush=True)
+                                break
+                            if (
+                                not args.dry_run
+                                and preempts_this_step < 2
+                                and (time.perf_counter() - r0) >= 0.25
+                            ):
+                                live_rgb, live_seq, live_cap_ms = desktop.capture_rgb()
+                                _, _, jump = compute_dirty_tiles(rgb, live_rgb, tile_size=args.tile_size)
+                                if jump >= 0.25:
+                                    await asyncio.sleep(0.04)
+                                    live_rgb, live_seq, live_cap_ms = desktop.capture_rgb()
+                                    coords, tiles, dirty_ratio = compute_dirty_tiles(
+                                        prev_rgb, live_rgb, tile_size=args.tile_size
+                                    )
+                                    await ws.send(pack_json_msg(MSG_INTERRUPT, {}))
+                                    env_text = desktop.env_state()
+                                    if env_text:
+                                        await ws.send(pack_json_msg(MSG_ENV_STATE, {"state": env_text}))
+                                    frame_id = next_frame_id
+                                    next_frame_id += 1
+                                    pkt, pkt_kind = pack_frame(
+                                        frame_id,
+                                        False,
+                                        live_rgb,
+                                        coords,
+                                        tiles,
+                                        dirty_ratio,
+                                        tile_size=args.tile_size,
+                                        force_thinking=args.think_on_transition and dirty_ratio >= 0.45,
+                                    )
+                                    bytes_sent += len(pkt)
+                                    rgb, seq, cap_ms = live_rgb, live_seq, live_cap_ms
+                                    prev_rgb = live_rgb
+                                    r0 = time.perf_counter()
+                                    await ws.send(pkt)
+                                    preempts_this_step += 1
+                                    preemptions += 1
+                                    if not args.quiet:
+                                        print(
+                                            f"[{step_idx:2d} PREEMPT] screen jumped dirty={jump:.2f} -> cancelled stale turn, sent frame {frame_id}",
+                                            flush=True,
+                                        )
+                    finally:
+                        if not recv_task.done():
+                            recv_task.cancel()
+                            try:
+                                await recv_task
+                            except asyncio.CancelledError:
+                                pass
+                    if aborted_by_user or act is None:
+                        break
                     wire_ms = (time.perf_counter() - r0) * 1000.0
                     wire_ms_list.append(wire_ms)
                     ttft_ms_list.append(float(act.get("ttft_ms", 0.0)))
@@ -484,6 +555,7 @@ async def run_mac_session(args: argparse.Namespace) -> dict[str, Any]:
                 "steps": len(wire_ms_list),
                 "s1_steps": s1_steps,
                 "s2_steps": s2_steps,
+                "preemptions": preemptions,
                 "bytes_sent_kb": round(bytes_sent / 1024.0, 1),
                 "capture_p50_ms": round(statistics.median(cap_ms_list), 2) if cap_ms_list else 0.0,
                 "wire_plus_gpu_p50_ms": round(statistics.median(wire_ms_list), 2) if wire_ms_list else 0.0,

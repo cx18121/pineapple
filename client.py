@@ -28,6 +28,7 @@ from backend import SessionConfig, VLLMBackend
 from protocol import (
     MSG_ACTION,
     MSG_ENV_STATE,
+    MSG_INTERRUPT,
     MSG_OPEN,
     MSG_READY,
     compute_dirty_tiles,
@@ -452,6 +453,19 @@ class CDPBrowser:
         raw = base64.b64decode(res["data"])
         return np.asarray(Image.open(BytesIO(raw)).convert("RGB"))
 
+    def latest_rgb_if_newer(self, since_seq: int) -> tuple[np.ndarray, int] | None:
+        if not self.use_screencast or self._frame_seq <= since_seq or not self._frames:
+            return None
+        seq, _, raw_bytes = self._frames[-1]
+        if seq == self._decoded_seq and self._decoded_rgb is not None:
+            return self._decoded_rgb, seq
+        rgb = np.asarray(Image.open(BytesIO(raw_bytes)).convert("RGB"))
+        if rgb.shape != (self.height, self.width, 3):
+            return None
+        self._decoded_seq = seq
+        self._decoded_rgb = rgb
+        return rgb, seq
+
     async def capture_rgb(self, wait_fresh_s: float = 0.08) -> tuple[np.ndarray, float]:
         t0 = time.perf_counter()
         if self.use_screencast:
@@ -671,6 +685,8 @@ async def run_stream_benchmark(
             spinner_turns = 0
             s1_steps = 0
             s2_steps = 0
+            preemptions = 0
+            next_frame_id = 0
             cap_ms_list: list[float] = []
             diff_pack_ms_list: list[float] = []
             wire_server_ms_list: list[float] = []
@@ -705,10 +721,13 @@ async def run_stream_benchmark(
                     await ws.send(pack_json_msg(MSG_ENV_STATE, {"state": env_text}))
 
                 d0 = time.perf_counter()
+                frame_id = next_frame_id
+                next_frame_id += 1
+                sent_seq = browser._frame_seq
                 coords, tiles, dirty_ratio = compute_dirty_tiles(prev_rgb, rgb, tile_size=args.tile_size)
                 dirty_ratios.append(dirty_ratio)
                 pkt, pkt_kind = pack_frame(
-                    step_idx,
+                    frame_id,
                     prev_rgb is None,
                     rgb,
                     coords,
@@ -727,8 +746,73 @@ async def run_stream_benchmark(
 
                 r0 = time.perf_counter()
                 await ws.send(pkt)
-                resp_type, act = unpack_msg(bytes(await ws.recv()))
-                assert resp_type == MSG_ACTION
+                allow_preempt = args.task != "moving_target" and not args.stateless and browser.use_screencast
+                preempts_this_step = 0
+                act: dict[str, Any]
+                if not allow_preempt:
+                    while True:
+                        resp_type, cand = unpack_msg(bytes(await ws.recv()))
+                        assert resp_type == MSG_ACTION
+                        if int(cand.get("frame_id", frame_id)) == frame_id:
+                            act = cand
+                            break
+                else:
+                    recv_task: asyncio.Task[Any] = asyncio.create_task(ws.recv())
+                    try:
+                        while True:
+                            done_set, _ = await asyncio.wait({recv_task}, timeout=0.06)
+                            if recv_task in done_set:
+                                resp_type, cand = unpack_msg(bytes(recv_task.result()))
+                                assert resp_type == MSG_ACTION
+                                if int(cand.get("frame_id", frame_id)) == frame_id:
+                                    act = cand
+                                    break
+                                recv_task = asyncio.create_task(ws.recv())
+                                continue
+                            if preempts_this_step < 2 and (time.perf_counter() - r0) >= 0.25:
+                                newer = browser.latest_rgb_if_newer(sent_seq)
+                                if newer is not None:
+                                    live_rgb, live_seq = newer
+                                    _, _, jump = compute_dirty_tiles(rgb, live_rgb, tile_size=args.tile_size)
+                                    if jump >= 0.25:
+                                        await asyncio.sleep(0.04)
+                                        newer2 = browser.latest_rgb_if_newer(live_seq)
+                                        if newer2 is not None:
+                                            live_rgb, live_seq = newer2
+                                        coords, tiles, dirty_ratio = compute_dirty_tiles(
+                                            prev_rgb, live_rgb, tile_size=args.tile_size
+                                        )
+                                        await ws.send(pack_json_msg(MSG_INTERRUPT, {}))
+                                        env_text = await browser.get_env_state()
+                                        await ws.send(pack_json_msg(MSG_ENV_STATE, {"state": env_text}))
+                                        frame_id = next_frame_id
+                                        next_frame_id += 1
+                                        pkt, pkt_kind = pack_frame(
+                                            frame_id,
+                                            False,
+                                            live_rgb,
+                                            coords,
+                                            tiles,
+                                            dirty_ratio,
+                                            tile_size=args.tile_size,
+                                        )
+                                        if pkt_kind == "full_jpeg":
+                                            full_frame_packets += 1
+                                        else:
+                                            tile_delta_packets += 1
+                                        bytes_sent += len(pkt)
+                                        rgb, prev_rgb, sent_seq = live_rgb, live_rgb, live_seq
+                                        r0 = time.perf_counter()
+                                        await ws.send(pkt)
+                                        preempts_this_step += 1
+                                        preemptions += 1
+                    finally:
+                        if not recv_task.done():
+                            recv_task.cancel()
+                            try:
+                                await recv_task
+                            except asyncio.CancelledError:
+                                pass
                 wire_ms = (time.perf_counter() - r0) * 1000.0
                 wire_server_ms_list.append(wire_ms)
                 ttft_ms_list.append(float(act.get("ttft_ms", 0.0)))
@@ -819,6 +903,7 @@ async def run_stream_benchmark(
                 "steps": len(e2e_step_ms_list),
                 "s1_steps": s1_steps,
                 "s2_steps": s2_steps,
+                "preemptions": preemptions,
                 "wall_s": round(wall_s, 3),
                 "bytes_sent_kb": round(bytes_sent / 1024.0, 1),
                 "tile_delta_packets": tile_delta_packets,

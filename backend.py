@@ -498,8 +498,7 @@ class VLLMBackend:
         sess = self._sessions[session_id]
         cfg = sess.config
         compact = cfg.action_format == "compact"
-        revisits = sess.state_tracker.observe(canvas_rgb)
-        step_changed = sess.state_tracker.last_step_changed_frac
+        revisits, step_changed, obs_grid = sess.state_tracker.peek(canvas_rgb)
 
         escalation_reason = ""
         if sess.pending_error and not cfg.stateless_single_frame:
@@ -527,7 +526,7 @@ class VLLMBackend:
         img_url = await asyncio.to_thread(encode_jpeg_data_url, canvas_rgb, self.jpeg_quality)
 
         env_prefix = f"[{env_state.strip()}]\n" if env_state.strip() else ""
-        appended_user_to_history = False
+        pending_user_msg: dict[str, Any] | None = None
         if cfg.stateless_single_frame:
             user_suffix = "Emit one compact action." if compact else "Emit one computer_use call."
             prompt_text = f"{env_prefix}Task: {cfg.instruction}\n{user_suffix}"
@@ -585,18 +584,14 @@ class VLLMBackend:
                 prompt_text = f"{env_prefix}{base_next}"
             if sess.pending_error:
                 prompt_text = f"{sess.pending_error}\n{prompt_text}"
-                sess.pending_error = ""
-            sess.messages.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": img_url}},
-                        {"type": "text", "text": prompt_text},
-                    ],
-                }
-            )
-            appended_user_to_history = True
-            request_messages = sess.messages
+            pending_user_msg = {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": img_url}},
+                    {"type": "text", "text": prompt_text},
+                ],
+            }
+            request_messages = [*sess.messages, pending_user_msg]
 
         is_qwen = "qwen" in active_model.lower()
         use_xml_jump = is_qwen and (not compact) and (not use_thinking)
@@ -689,6 +684,9 @@ class VLLMBackend:
                         entry["args"].append(str(fn["arguments"]))
 
         t_end = time.perf_counter()
+        sess.state_tracker.commit(obs_grid, step_changed)
+        if not cfg.stateless_single_frame and not use_s1_model:
+            sess.pending_error = ""
         ttft_ms = ((first_tok_at - req_t0) * 1000.0) if first_tok_at is not None else ((t_end - req_t0) * 1000.0)
         decode_ms = max(0.0, (t_end - req_t0) * 1000.0 - ttft_ms)
         server_ms = (t_end - t_start) * 1000.0
@@ -721,8 +719,11 @@ class VLLMBackend:
             parsed_compact = parse_compact_action(content, cfg.width, cfg.height, frame_id)
             if not cfg.stateless_single_frame:
                 if parsed_compact is not None:
-                    if not appended_user_to_history:
-                        sess.messages.append({"role": "user", "content": f"{env_prefix}[S1 observation]"})
+                    sess.messages.append(
+                        pending_user_msg
+                        if pending_user_msg is not None
+                        else {"role": "user", "content": f"{env_prefix}[S1 observation]"}
+                    )
                     assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
                     if reasoning:
                         assistant_msg["reasoning_content"] = reasoning
@@ -731,8 +732,6 @@ class VLLMBackend:
                     sess.recent_actions = sess.recent_actions[-3:]
                     sess.step_count += 1
                 else:
-                    if appended_user_to_history:
-                        sess.messages.pop()
                     sess.pending_error = (
                         "Previous response ended without a valid compact action. "
                         "Keep reasoning brief and output one compact action."
@@ -793,8 +792,11 @@ class VLLMBackend:
 
         if not cfg.stateless_single_frame:
             if parsed_calls:
-                if not appended_user_to_history:
-                    sess.messages.append({"role": "user", "content": f"{env_prefix}[S1 observation]"})
+                sess.messages.append(
+                    pending_user_msg
+                    if pending_user_msg is not None
+                    else {"role": "user", "content": f"{env_prefix}[S1 observation]"}
+                )
                 assistant_msg = {
                     "role": "assistant",
                     "content": "",
@@ -841,8 +843,6 @@ class VLLMBackend:
                         }
                     )
             else:
-                if appended_user_to_history:
-                    sess.messages.pop()
                 sess.pending_error = (
                     f"Previous response failed ({raw_error or 'missing tool call'}). "
                     "Keep reasoning brief and emit one valid computer_use tool call."
