@@ -233,18 +233,22 @@ PY
 
   run-browser)
     if [[ -z "$TASK" ]]; then
-      echo "error: --task moving_target|workflow|url is required" >&2
+      echo "error: --task moving_target|workflow|multi_tab|scroll_hover|drag_slider|error_recovery|url is required" >&2
       exit 2
     fi
     WS_URL="$(resolve_ws_url)"
     mkdir -p "$ARTIFACT_DIR"
     OUT_JSON="${ARTIFACT_DIR}/browser_${TASK}.json"
+    TRACE_JSONL="${ARTIFACT_DIR}/browser_${TASK}.trace.jsonl"
+    SHOT_JPG="${ARTIFACT_DIR}/browser_${TASK}_final.jpg"
     (
       cd "$REPO_ROOT"
       uv run python client.py \
         --mode stream \
         --task "$TASK" \
         --server-url "$WS_URL" \
+        --screenshot-out "$SHOT_JPG" \
+        --trace-out "$TRACE_JSONL" \
         --out "$OUT_JSON" \
         ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
         > "${ARTIFACT_DIR}/browser_${TASK}.stdout.txt" \
@@ -257,6 +261,7 @@ PY
     WS_URL="$(resolve_ws_url)"
     mkdir -p "$ARTIFACT_DIR"
     OUT_JSON="${ARTIFACT_DIR}/aim_trainer.json"
+    TRACE_JSONL="${ARTIFACT_DIR}/aim_trainer.trace.jsonl"
     SHOT_JPG="${ARTIFACT_DIR}/aim_trainer_final.jpg"
     (
       cd "$REPO_ROOT"
@@ -269,6 +274,7 @@ PY
         --action-format tool \
         --max-steps 45 \
         --screenshot-out "$SHOT_JPG" \
+        --trace-out "$TRACE_JSONL" \
         --out "$OUT_JSON" \
         ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
         > "${ARTIFACT_DIR}/aim_trainer.stdout.txt" \

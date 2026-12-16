@@ -5,13 +5,14 @@ description: End-to-end verification harness for Pineapple's binary tile-delta W
 
 # Verify Pineapple
 
-Pineapple is a Computer-Use Agent (CUA) streaming inference server and client suite with five user-facing verification surfaces:
+Pineapple is a Computer-Use Agent (CUA) streaming inference server and client suite with six user-facing verification surfaces:
 
 1. **Local browser moving-target benchmark.** Stateful binary tile-delta WebSocket server (`server.py`) with `mock` (`$0` local) or `vllm` (live GPU) backends, driven by `client.py --task moving_target`.
 2. **Local browser workflow and CDP settle.** `client.py --task workflow` against `targets/workflow_app.html` (`600 ms` `/api/search` + `200 ms` `/api/save` spinners) with same-origin main-frame CDP settling.
-3. **Unattended external URL and Aim Trainer streaming.** `client.py --task url --url <url> --instruction <prompt>` (wrapped by `control-pineapple run-aim` for `https://humanbenchmark.com/tests/aim`) driving real live websites headlessly without touching the host mouse or keyboard.
-4. **macOS desktop surface.** `mac_client.py` plus native Swift `ScreenCaptureKit`/`CGEvent` helper (`.mac_helper`, compiled from `mac_helper.swift`), supporting safe `--dry-run` and live interactive desktop control.
-5. **Offline trace analyzer and server profiler CLIs.** `capture.py` (`32x32` dirty-tile ratios) and `bench.py` (multi-turn SSE concurrency sweeps, SGLang kernel traces, CPU multimodal preprocessing).
+3. **Local browser reliability suite.** `client.py --task <multi_tab|scroll_hover|drag_slider|error_recovery>` testing multi-tab `ctrl+tab`, pre-filled `replace`, `MSG_ENV_STATE`, `hover`, `drag`, and async HTTP `422` + Unicode recovery.
+4. **Unattended external URL and Aim Trainer streaming.** `client.py --task url --url <url> --instruction <prompt>` (wrapped by `control-pineapple run-aim` for `https://humanbenchmark.com/tests/aim`) driving real live websites headlessly without touching the host mouse or keyboard.
+5. **macOS desktop surface.** `mac_client.py` plus native Swift `ScreenCaptureKit`/`CGEvent` helper (`.mac_helper`, compiled from `mac_helper.swift`), supporting safe `--dry-run`, `ENV_STATE`, safe clipboard paste, and global `Cmd+Shift+.` abort.
+6. **Offline trace analyzer and server profiler CLIs.** `capture.py` (`32x32` dirty-tile ratios) and `bench.py` (multi-turn SSE concurrency sweeps, SGLang kernel traces, CPU multimodal preprocessing).
 
 Read [`features/README.md`](./features/README.md) first to pick the feature recipes covering your change.
 
@@ -57,7 +58,7 @@ Doctor writes `artifacts/verify-$RUN_ID/doctor.json` and checks:
 1. Local mode only: the exact PID started by `RUN_ID` is alive and `lsof` confirms that exact PID owns the listening TCP port.
 2. A live binary `MSG_OPEN -> MSG_READY` WebSocket handshake succeeds and returns a `session_id`.
 3. A local Chromium or `chrome-headless-shell` binary is discoverable by `client.find_chromium_binary()`.
-4. On macOS, `.mac_helper` compiles cleanly and `INFO` reports `screen_ok`, `ax_ok`, and non-zero `cap_w`/`cap_h`/`logical_w`/`logical_h`.
+4. On macOS, `.mac_helper` compiles cleanly and `INFO` reports `screen_ok`, `ax_ok`, `hotkey_ok`, and non-zero `cap_w`/`cap_h`/`logical_w`/`logical_h`.
 
 Refuse to drive an instance if `doctor` exits non-zero or reports `healthy: false`.
 
@@ -72,6 +73,10 @@ Use the feature map in [`features/README.md`](./features/README.md) as the sourc
 - **Browser workflow and CDP network settle (`workflow_app.html`, requires `vllm` backend for full LLM completion):**
   ```bash
   "$HELPER" run-browser --run-id "$RUN_ID" --task workflow -- --action-format compact --max-steps 20
+  ```
+- **Browser reliability suite (`multi_tab`, `scroll_hover`, `drag_slider`, `error_recovery`, requires `vllm` backend for full VLM completion):**
+  ```bash
+  "$HELPER" run-browser --run-id "$RUN_ID" --ws-url "ws://<host>:8765" --task multi_tab -- --action-format tool --max-steps 25
   ```
 - **Unattended live Aim Trainer (`https://humanbenchmark.com/tests/aim`, requires `vllm` backend, zero desktop interference):**
   ```bash
@@ -95,7 +100,7 @@ Proof artifacts live in `/Users/charliexue/Projects/personal/pineapple/artifacts
 - Drive the real user path (real Chromium CDP and real binary WebSocket packets, or real `ScreenCaptureKit` frames), never unit-level stubs or internal state setters.
 - Capture both the action and the resulting state: DOM metrics (`window.__PINEAPPLE_METRICS__`, `window.__WORKFLOW_STATE__`, or `dom_metrics.page_text` + `--screenshot-out`), per-step `trace.jsonl`, and annotated crosshair frames (`step_NNN_click.jpg`) for macOS runs.
 - Verify side effects alongside stdout: check JSON output files on disk, `s1_steps`, `s2_steps`, `bytes_sent_kb`, `tile_delta_packets`, `idle_bytes_sent == 0`, and `spinner_turns == 0`.
-- **What `mac_client.py --dry-run` actually skips vs executes.** `--dry-run` **still** starts `ScreenCaptureKit`, opens a real WebSocket session to `server.py`, transmits live screen frames over the network, and writes `runs/<ts>_<sid>/` to disk. It skips **only** `desktop.execute_action()`, animation settle polling, and human takeover checks. `control-pineapple run-mac-dry` observes `MOUSE_POS` before and after and checks `any_executed == false` in `trace.jsonl`.
+- **What `mac_client.py --dry-run` actually skips vs executes.** `--dry-run` **still** starts `ScreenCaptureKit`, opens a real WebSocket session to `server.py`, transmits live screen frames and `MSG_ENV_STATE` over the network, and writes `runs/<ts>_<sid>/` to disk. It skips **only** `desktop.execute_action()`, animation settle polling, and `Cmd+Shift+.` abort checks. `control-pineapple run-mac-dry` observes `MOUSE_POS` before and after and checks `any_executed == false` in `trace.jsonl`.
 - **Stand-in disclosure.** Running with `--backend mock` proves the binary wire protocol, tile-delta canvas reconstruction, Chromium CDP capture/click injection, idle gating, and macOS `ScreenCaptureKit` pipeline. It does **not** prove live VLM grounding, `MTP=3` decode speed, XGrammar compliance, S1/S2 escalation, `workflow_app.html` completion, or `humanbenchmark.com/tests/aim` scores — disclose those as unverified unless also run against a live `vllm` GPU endpoint.
 
 ## Cleanup

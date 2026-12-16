@@ -386,6 +386,7 @@ class VLLMBackend:
         model: str,
         s1_base_url: str | None = None,
         s1_model: str | None = None,
+        s1_entropy_threshold: float = 0.85,
         jpeg_quality: int = 90,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -393,6 +394,7 @@ class VLLMBackend:
         self.s1_base_url = s1_base_url.rstrip("/") if s1_base_url else None
         self.s1_model = s1_model or None
         self._dual_model = bool(self.s1_base_url and self.s1_model)
+        self.s1_entropy_threshold = s1_entropy_threshold
         self.jpeg_quality = jpeg_quality
         self._sessions: dict[str, _VLLMSession] = {}
         self._client = httpx.AsyncClient(
@@ -448,7 +450,7 @@ class VLLMBackend:
             escalation_reason = "parse_recovery"
         elif revisits >= 1 and not cfg.stateless_single_frame:
             escalation_reason = f"state_revisit:{revisits}"
-        elif sess.last_entropy >= 0.85 and not cfg.stateless_single_frame:
+        elif sess.last_entropy >= self.s1_entropy_threshold and not cfg.stateless_single_frame:
             escalation_reason = f"high_entropy:{sess.last_entropy:.2f}"
         elif force_thinking or (
             self._dual_model
@@ -457,7 +459,7 @@ class VLLMBackend:
             and step_changed >= 0.45
         ):
             escalation_reason = "transition"
-        elif sess.step_count == 0 and not cfg.stateless_single_frame and cfg.os_hint == "macos":
+        elif sess.step_count == 0 and not cfg.stateless_single_frame and (cfg.os_hint == "macos" or self._dual_model):
             escalation_reason = "initial_plan"
 
         use_thinking = cfg.thinking or bool(escalation_reason)

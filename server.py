@@ -140,6 +140,7 @@ def main() -> None:
     parser.add_argument("--model", default="Qwen/Qwen3.5-35B-A3B-FP8")
     parser.add_argument("--s1-vllm-url", default=None)
     parser.add_argument("--s1-model", default=None)
+    parser.add_argument("--s1-entropy-threshold", type=float, default=0.85)
     args = parser.parse_args()
 
     backend: SessionBackend
@@ -151,6 +152,7 @@ def main() -> None:
             model=args.model,
             s1_base_url=args.s1_vllm_url,
             s1_model=args.s1_model,
+            s1_entropy_threshold=args.s1_entropy_threshold,
         )
 
     asyncio.run(run_server(args.host, args.port, backend))

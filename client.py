@@ -584,6 +584,7 @@ async def run_stream_benchmark(
             e2e_step_ms_list: list[float] = []
             dirty_ratios: list[float] = []
             t_run_start = time.perf_counter()
+            trace_rows: list[dict[str, Any]] = []
 
             for step_idx in range(args.max_steps):
                 s0 = time.perf_counter()
@@ -601,6 +602,7 @@ async def run_stream_benchmark(
 
                 rgb, cap_ms = await browser.capture_rgb()
                 cap_ms_list.append(cap_ms)
+                env_text = ""
                 if args.task != "moving_target" and not args.stateless:
                     env_text = await browser.get_env_state()
                     await ws.send(pack_json_msg(MSG_ENV_STATE, {"state": env_text}))
@@ -621,7 +623,8 @@ async def run_stream_benchmark(
                     full_frame_packets += 1
                 else:
                     tile_delta_packets += 1
-                diff_pack_ms_list.append((time.perf_counter() - d0) * 1000.0)
+                diff_pack_ms = (time.perf_counter() - d0) * 1000.0
+                diff_pack_ms_list.append(diff_pack_ms)
                 bytes_sent += len(pkt)
                 prev_rgb = rgb
 
@@ -629,7 +632,8 @@ async def run_stream_benchmark(
                 await ws.send(pkt)
                 resp_type, act = unpack_msg(bytes(await ws.recv()))
                 assert resp_type == MSG_ACTION
-                wire_server_ms_list.append((time.perf_counter() - r0) * 1000.0)
+                wire_ms = (time.perf_counter() - r0) * 1000.0
+                wire_server_ms_list.append(wire_ms)
                 ttft_ms_list.append(float(act.get("ttft_ms", 0.0)))
                 decode_ms_list.append(float(act.get("decode_ms", 0.0)))
                 if act.get("thinking_used"):
@@ -637,14 +641,57 @@ async def run_stream_benchmark(
                 else:
                     s1_steps += 1
 
+                exec_ms = 0.0
+                if not act.get("done"):
+                    exec_ms = await browser.execute_action(act)
+                    exec_ms_list.append(exec_ms)
+                    await asyncio.sleep(0.005)
+
+                step_ms = (time.perf_counter() - s0) * 1000.0
+                e2e_step_ms_list.append(step_ms)
+                if getattr(args, "trace_out", None):
+                    trace_rows.append(
+                        {
+                            "step": step_idx,
+                            "env_state": env_text,
+                            "packet_type": pkt_kind,
+                            "packet_bytes": len(pkt),
+                            "dirty_tiles": len(coords),
+                            "dirty_ratio": round(dirty_ratio, 4),
+                            "capture_ms": round(cap_ms, 2),
+                            "diff_pack_ms": round(diff_pack_ms, 2),
+                            "wire_plus_server_ms": round(wire_ms, 2),
+                            "ttft_ms": act.get("ttft_ms"),
+                            "decode_ms": act.get("decode_ms"),
+                            "exec_ms": round(exec_ms, 2),
+                            "e2e_step_ms": round(step_ms, 2),
+                            "model_used": act.get("model_used"),
+                            "thinking_used": act.get("thinking_used"),
+                            "escalation_reason": act.get("escalation_reason"),
+                            "revisit_count": act.get("revisit_count"),
+                            "action_entropy": act.get("action_entropy"),
+                            "min_top1_prob": act.get("min_top1_prob"),
+                            "action": act.get("action"),
+                            "norm_xy": [act.get("norm_x"), act.get("norm_y")],
+                            "xy": [act.get("x"), act.get("y")],
+                            "end_xy": [act.get("end_x"), act.get("end_y")],
+                            "text": act.get("text"),
+                            "replace": act.get("replace"),
+                            "key": act.get("key"),
+                            "scroll_dy": act.get("scroll_dy"),
+                            "raw_output": act.get("raw_output"),
+                            "raw_error": act.get("raw_error"),
+                            "reasoning": act.get("reasoning"),
+                        }
+                    )
                 if act.get("done"):
-                    e2e_step_ms_list.append((time.perf_counter() - s0) * 1000.0)
                     break
 
-                exec_ms = await browser.execute_action(act)
-                exec_ms_list.append(exec_ms)
-                await asyncio.sleep(0.005)
-                e2e_step_ms_list.append((time.perf_counter() - s0) * 1000.0)
+            if getattr(args, "trace_out", None):
+                args.trace_out.parent.mkdir(parents=True, exist_ok=True)
+                with args.trace_out.open("w", encoding="utf-8") as tf:
+                    for row in trace_rows:
+                        tf.write(json.dumps(row) + "\n")
 
             idle_bytes_sent = 0
             if args.idle_check_s > 0:
@@ -788,6 +835,7 @@ def main() -> None:
     parser.add_argument("--idle-check-s", type=float, default=0.0)
     parser.add_argument("--turnbased-pause-ms", type=int, default=250)
     parser.add_argument("--screenshot-out", type=Path, default=None)
+    parser.add_argument("--trace-out", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
