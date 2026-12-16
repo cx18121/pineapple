@@ -365,13 +365,19 @@ func currentEnvState() -> String {
             if visApps.count >= 5 { break }
         }
     }
+    let regularPids = Set(
+        NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .map { $0.processIdentifier }
+    )
     var seenAll = Set<String>()
     var allApps: [String] = []
     if let listAll = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
         for win in listAll {
             let layer = (win[kCGWindowLayer as String] as? Int) ?? -1
-            guard layer == 0, let owner = win[kCGWindowOwnerName as String] as? String, !owner.isEmpty else { continue }
-            if owner == "Window Server" || owner == "Dock" || owner == "Control Center" || owner == "Finder" { continue }
+            let pid = (win[kCGWindowOwnerPID as String] as? pid_t) ?? -1
+            guard layer == 0, regularPids.contains(pid),
+                  let owner = win[kCGWindowOwnerName as String] as? String, !owner.isEmpty, owner != "Finder" else { continue }
             if !seenAll.contains(owner) {
                 seenAll.insert(owner)
                 allApps.append(owner)
