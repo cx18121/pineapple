@@ -5,20 +5,21 @@ Browser reliability suite exercises the four real-world web interaction patterns
 ## Sub-features
 
 - `rel-multi-tab` opens two tabs (`multi_tab_source.html` and `multi_tab_form.html`), sends `[URL | Tabs | Focus]` via `MSG_ENV_STATE`, switches tabs via `key(ctrl+tab)`, replaces pre-filled inputs (`replace=True`), and verifies `INV-8842-ZETA` and `4750`.
-- `rel-scroll-hover` sends `Scroll: X%` via `MSG_ENV_STATE`, scrolls `long_scroll_hover.html` to `prod-eu-west-34`, uses `hover` to reveal `.restart-btn`, clicks it, and displays the fixed `#banner` toast.
+- `rel-scroll-hover` sends `Scroll: X%` via `MSG_ENV_STATE`, scrolls `long_scroll_hover.html` (scaling small wheel-notch deltas `0 < |dy| <= 20` by `40x`) to `prod-eu-west-34`, uses `hover` to reveal `.restart-btn`, clicks it, and displays the fixed `#banner` toast.
 - `rel-drag-slider` executes interpolated CDP `drag` actions on `drag_slider.html` to move `Deploy v2.4` into `Done` and drag the Canary Traffic slider thumb to `75%` (`68..82`).
 - `rel-error-recovery` settles through the `350 ms` `/api/submit_ticket` spinner (`0` spinner turns), reads the HTTP `422` error banner, updates code to `SUP-401-URGENT` and note to include Unicode `café ✓`, resubmits, and confirms the modal.
+- `rel-browser-controls` handles headless `<select>` controls (exposing `[current: ... | options: ...]` in `MSG_ENV_STATE`, React-safe arrow/type-ahead/text selection), `target="_blank"` popup tab auto-attach, `goto`/`go_back`, `terminate(result)`, mid-turn `MSG_INTERRUPT` preemption (`preemptions` key), and `48K`-token context rollover.
 
 ## How to get to it (user POV)
 
-- Run any task via `uv run python client.py --mode stream --task <multi_tab|scroll_hover|drag_slider|error_recovery> --server-url ws://<host>:<port> --action-format tool --trace-out <trace.jsonl> --screenshot-out <final.jpg>`.
+- Run any task via `uv run pineapple browser --mode stream --task <multi_tab|scroll_hover|drag_slider|error_recovery> --server-url ws://<host>:<port> --action-format tool --trace-out <trace.jsonl> --screenshot-out <final.jpg>`.
 - Or invoke `control-pineapple run-browser --run-id "$RUN_ID" --ws-url ws://<host>:8765 --task <task> -- --action-format tool --max-steps 25`.
 
 ## Driving it with control-pineapple
 
 Preconditions:
 
-- Live GPU `vllm` Pineapple server reachable via `--ws-url ws://<host>:8765` (default single-model `nvidia/Qwen3.8-27B-NVFP4` with `MTP=5`), or local `CDPBrowser` deterministic check when verifying HTML/CDP mechanics offline.
+- Live GPU `vllm` or `vllm-inproc` Pineapple server reachable via `--ws-url ws://<host>:8765` (default `nvidia/Qwen3.8-27B-NVFP4` with `DFlash2` or `MTP=5`), or `control-pineapple run-tests` when verifying CDP/DOM mechanics offline.
 - `control-pineapple doctor --run-id "$RUN_ID" --ws-url ws://<host>:8765` reports `"healthy": true` and a valid `chromium_binary`.
 
 - **Run all four reliability tasks in native `tool` mode.** Execute `control-pineapple run-browser --run-id "$RUN_ID" --ws-url ws://<host>:8765 --task "$T" -- --action-format tool --max-steps 30` for `T` in `multi_tab`, `scroll_hover`, `drag_slider`, `error_recovery`. Every command exits `0`.

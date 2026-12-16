@@ -90,7 +90,8 @@ case "$CMD" in
         --host 127.0.0.1 \
         --port "$PORT" \
         --vllm-url "$VLLM_URL" \
-        --model "$MODEL" >"$SERVER_LOG" 2>&1 </dev/null &
+        --model "$MODEL" \
+        ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} >"$SERVER_LOG" 2>&1 </dev/null &
       echo $! > "${STATE_DIR}/server.pid"
     )
     PID="$(cat "${STATE_DIR}/server.pid")"
@@ -326,6 +327,15 @@ PY
     )
     ;;
 
+  run-tests)
+    mkdir -p "$ARTIFACT_DIR"
+    OUT_TXT="${ARTIFACT_DIR}/pytest.txt"
+    (
+      cd "$REPO_ROOT"
+      uv run pytest -v ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} | tee "$OUT_TXT"
+    )
+    ;;
+
   stop)
     if [[ ! -f "$STATE_FILE" ]]; then
       rm -rf "$STATE_DIR"
@@ -352,7 +362,7 @@ PY
     ;;
 
   *)
-    echo "usage: control-pineapple <start|doctor|run-browser|run-aim|run-mac-dry|stop> --run-id <id> [options]" >&2
+    echo "usage: control-pineapple <start|doctor|run-tests|run-browser|run-aim|run-mac-dry|stop> --run-id <id> [options]" >&2
     exit 2
     ;;
 esac

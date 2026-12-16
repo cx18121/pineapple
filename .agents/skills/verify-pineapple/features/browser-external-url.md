@@ -4,28 +4,28 @@ Browser external URL streaming drives real public websites (such as `https://hum
 
 ## Sub-features
 
-- `url-aim-tool-s1s2` completes all 30 targets on `https://humanbenchmark.com/tests/aim` in stateful native `tool` mode, proving `VisualStateTracker` (`32x32` tile-luma grid) and non-digit entropy filtering avoid false `S2` escalations (`s2_steps == 0` when clicks hit).
-- `url-aim-compact-speed` completes all 30 targets in stateless `compact` XGrammar mode for peak live-website click speed (`Average time per target` typically under `350 ms` including Chromium's `~70 ms` PNG readback).
-- `url-same-origin-settle` ignores third-party ad/analytics iframes and XHR beacons via `_origin_host` + `_main_frame_id` filtering and stale-request pruning so background ad requests never add `1 s` stalls per click.
-- `url-final-proof` captures both `dom_metrics.page_text` (containing the final `Average time per target` score) and `--screenshot-out` JPEG evidence.
+- `url-aim-tool-s1s2` completes all 30 targets on `https://humanbenchmark.com/tests/aim` in stateful native `tool` mode (constant Qwen3.8 S1/S2 prefix + `reasoning_effort="low"`), proving `VisualStateTracker` (`revisits >= 2`), `repeat_streak >= 2`, and consecutive-digit-filtered entropy avoid false `S2` escalations (`s2_steps == 0` when clicks hit).
+- `url-aim-compact-speed` completes all 30 targets in `--stateless` `compact` XGrammar mode (skipping `logprobs`, preemption, and `MSG_ENV_STATE`) over CDP `Page.startScreencast` PNG ring buffer (`3–15 ms` capture).
+- `url-same-origin-settle` ignores third-party ad/analytics iframes and XHR beacons via `_origin_host` + `_main_frame_id` filtering (`0.45 s` settle budget for `--task url`), stale-request pruning, and `1.0 s`-guarded double-rAF paint settle.
+- `url-final-proof` captures `dom_metrics.page_text` (containing the final `Average time per target` score), `preemptions`, `result` (from `terminate(result)`), `--trace-out` JSONL, and `--screenshot-out` JPEG evidence.
 
 ## How to get to it (user POV)
 
-- Run `uv run python client.py --mode stream --task url --url "<https://...>" --instruction "<goal>" --server-url ws://<host>:<port> --action-format tool --max-steps 45 --screenshot-out <path>`.
+- Run `uv run pineapple browser --mode stream --task url --url "<https://...>" --instruction "<goal>" --server-url ws://<host>:<port> --action-format tool --max-steps 45 --screenshot-out <path>`.
 - Or invoke `control-pineapple run-aim --run-id "$RUN_ID" --ws-url ws://<host>:8765` for the standardized Human Benchmark Aim Trainer verification.
 
 ## Driving it with control-pineapple
 
 Preconditions:
 
-- Live GPU `vllm` Pineapple server reachable via `--ws-url ws://<host>:8765` (or started locally via `control-pineapple start --backend vllm ...`).
+- Live GPU `vllm` or `vllm-inproc` Pineapple server reachable via `--ws-url ws://<host>:8765` (or started locally via `control-pineapple start --backend vllm ...`).
 - Outbound HTTPS access to `https://humanbenchmark.com/tests/aim`.
 - `control-pineapple doctor --run-id "$RUN_ID" --ws-url ws://<host>:8765` reports `"healthy": true` and a valid `chromium_binary`.
 
 - **Run stateful native `tool` S1/S2 Aim Trainer test.** Execute `control-pineapple run-aim --run-id "$RUN_ID" --ws-url ws://<host>:8765`. Exit code is `0` and stdout prints `aim_trainer.json`.
-- **Verify 30-target completion and zero false S2 escalations.** Inspect `artifacts/verify-$RUN_ID/aim_trainer.json` and `aim_trainer_final.jpg`. `dom_metrics.page_text` contains `"Average time per target"` and `"ms"`, `steps` is between `31` and `36` (`32` for `30/30` zero-miss completion), `s2_steps` is at most `2` (`0` on a clean run), `full_frame_packets` equals `1`, and `wire_plus_server_p50_ms` is under `450`.
-- **Verify stateless `compact` speed mode.** Execute `control-pineapple run-browser --run-id "$RUN_ID" --ws-url ws://<host>:8765 --task url -- --url "https://humanbenchmark.com/tests/aim" --instruction "Click the white and blue target circle on the Aim Trainer immediately. If the final Average time per target score screen is shown with Save score and Try again buttons, output done()." --action-format compact --stateless --max-steps 40 --screenshot-out "artifacts/verify-$RUN_ID/aim_compact_final.jpg"`. Inspect `artifacts/verify-$RUN_ID/browser_url.json`: `dom_metrics.page_text` contains `"Average time per target"`, `s2_steps` equals `0`, `decode_p50_ms` is under `60`, and `e2e_step_p50_ms` is under `380` (confirming third-party ad requests did not wedge `wait_cdp_settled`).
-- **Proof.** Retain `doctor.json`, `aim_trainer.json`, `aim_trainer_final.jpg`, `browser_url.json`, and `aim_compact_final.jpg`.
+- **Verify 30-target completion and zero false S2 escalations.** Inspect `artifacts/verify-$RUN_ID/aim_trainer.json` and `aim_trainer_final.jpg`. `dom_metrics.page_text` contains `"Average time per target"` and `"ms"`, `steps` is between `31` and `36` (`32` for `30/30` zero-miss completion), `s2_steps` is at most `2` (`0` on a clean run), `full_frame_packets` equals `1`, and `capture_p50_ms` is under `25`.
+- **Verify stateless `compact` speed mode.** Execute `control-pineapple run-browser --run-id "$RUN_ID" --ws-url ws://<host>:8765 --task url -- --url "https://humanbenchmark.com/tests/aim" --instruction "Click the white and blue target circle on the Aim Trainer immediately. If the final Average time per target score screen is shown with Save score and Try again buttons, output done()." --action-format compact --stateless --max-steps 40`. Inspect `artifacts/verify-$RUN_ID/browser_url.json` and `browser_url_final.jpg`: `dom_metrics.page_text` contains `"Average time per target"`, `s2_steps` equals `0`, `preemptions` equals `0`, and `capture_p50_ms` is under `25`.
+- **Proof.** Retain `doctor.json`, `aim_trainer.json`, `aim_trainer_final.jpg`, `browser_url.json`, and `browser_url_final.jpg`.
 
 ## Gotchas
 

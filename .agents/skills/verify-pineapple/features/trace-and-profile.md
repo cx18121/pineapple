@@ -1,10 +1,10 @@
 # Trajectory analyzer and server profiler
 
-Trajectory analyzer (`capture.py`) pulls real desktop trajectories and reports per-action `32x32` dirty-tile statistics, while server profiler (`bench.py`) runs multi-turn SSE concurrency sweeps, SGLang `/start_profile` kernel breakdowns, and isolated CPU multimodal preprocessing benchmarks.
+Trajectory analyzer (`benchmarks/capture.py`) pulls real desktop trajectories and reports per-action `32x32` dirty-tile statistics, while server profiler (`benchmarks/bench.py`) runs multi-turn SSE concurrency sweeps, SGLang `/start_profile` kernel breakdowns, and isolated CPU multimodal preprocessing benchmarks.
 
 ## Sub-features
 
-- `tp-analyze-local` computes `dirty_p50`, `dirty_p90`, `dirty_mean`, and `by_prev_action` breakdowns for any local trajectory folder using `protocol.compute_dirty_tiles` and emits a JSON array of trajectory reports.
+- `tp-analyze-local` computes `dirty_p50`, `dirty_p90`, `dirty_mean`, and `by_prev_action` breakdowns for any local trajectory folder using `pineapple.protocol.compute_dirty_tiles` and emits a JSON array of trajectory reports.
 - `tp-server-sweep` replays a multi-turn screenshot trace against an OpenAI-compatible `/v1/chat/completions` SSE endpoint with unique per-worker `8x8` JPEG corner nonces and staggered starts.
 - `tp-sglang-trace` triggers SGLang `/start_profile` and `/stop_profile` (using `--admin-key` or `SGLANG_ADMIN_API_KEY`) and ranks top GPU kernels.
 - `tp-cpu-preprocess` times PIL JPEG decode and HuggingFace `AutoProcessor` across `1, 10, 28` images.
@@ -26,6 +26,7 @@ Preconditions:
 
 - **Analyze a local trajectory.** Run `uv run python benchmarks/capture.py --analyze traces/chrome-2-e31830af > "artifacts/verify-$RUN_ID/trace_stats.json"`. Exit code is `0`, and `trace_stats.json` parses as a non-empty JSON array whose `[0]` element contains `frames`, `resolution`, `dirty_p50`, `dirty_p90`, `dirty_mean`, and `by_prev_action`.
 - **Verify `benchmarks/bench.py server` against an OpenAI SSE endpoint.** Against a running vLLM or SGLang server (or an ephemeral local mock SSE HTTP server when verifying CLI wiring offline), run `uv run python benchmarks/bench.py server --base-url "$API_URL" --model "$MODEL" --frames-dir traces/libreoffice-calc-23-51e8017a --steps 3 --concurrency 1 4 --pause-ms 20 --out "artifacts/verify-$RUN_ID/bench_server.json"`. Exit code is `0`, and `runs` contains both `concurrency: 1` and `concurrency: 4` entries, each with `errors == 0`, `ttft_p50_ms`, `decode_p50_ms`, and `max_payload_mb`.
+- **Skip disclosure for GPU/SGLang-only subcommands.** Report `tp-sglang-trace` as `verified-unreachable` without a running SGLang server configured with `SGLANG_ADMIN_API_KEY`, and `tp-cpu-preprocess` as `verified-unreachable` unless the optional `[gpu]` extra (`torch`, `transformers`) is installed.
 - **Proof.** Retain `artifacts/verify-$RUN_ID/trace_stats.json` and `artifacts/verify-$RUN_ID/bench_server.json` with exact commands and exit codes.
 
 ## Gotchas
