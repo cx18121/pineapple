@@ -870,8 +870,17 @@ def build_ui_mate_system_prompt(os_hint: str) -> str:
         "<parameter=example_parameter_1>\n"
         "value_1\n"
         "</parameter>\n"
+        "<parameter=example_parameter_2>\n"
+        "This is the value for the second parameter\n"
+        "that can span\n"
+        "multiple lines\n"
+        "</parameter>\n"
         "</function>\n"
         "</tool_call>\n\n"
+        "Reminder:\n"
+        "- Function calls MUST follow the specified format: an inner <function=...> block must be nested within <tool_call></tool_call> XML tags\n"
+        "- Required parameters (including coordinate for clicks/drag/mouse_move, text for type, keys for hotkey/press) MUST be specified\n"
+        "- You may provide optional reasoning before the function call, but NOT after\n\n"
         "# Response format\n\n"
         "Response format for every step:\n"
         "1) Thought: A single <think>...</think> block assessing progress and planning the next action.\n"
@@ -879,6 +888,7 @@ def build_ui_mate_system_prompt(os_hint: str) -> str:
         "3) Tool Execution: One or more <tool_call>...</tool_call> blocks.\n"
         "Rules:\n"
         "- Output strictly in the order: <think>...</think>, <action>...</action>, <tool_call>...</tool_call>.\n"
+        "- Always include <parameter=coordinate>[x, y]</parameter> on every click, mouse_move, and drag call.\n"
         "- When the task is visibly complete, use action=finished with status=success."
     )
 
@@ -963,7 +973,12 @@ def parse_ui_mate_response(
     last_xy: tuple[int, int, int, int],
 ) -> tuple[ActionResult, str, tuple[int, int, int, int]]:
     think_m = re.search(r"<think>(.*?)</think>", response, re.DOTALL | re.IGNORECASE)
-    reasoning = think_m.group(1).strip() if think_m else ""
+    if think_m:
+        reasoning = think_m.group(1).strip()
+    elif "</think>" in response:
+        reasoning = response.split("</think>", 1)[0].strip()
+    else:
+        reasoning = ""
     calls: list[dict[str, Any]] = []
     for m in re.finditer(r"<tool_call>(.*?)</tool_call>", response, re.DOTALL):
         parsed = parse_xml_tool_call(m.group(1))
