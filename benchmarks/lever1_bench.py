@@ -108,7 +108,7 @@ async def run_bench(args: argparse.Namespace) -> dict:
         for i in range(8):
             be.close_session(f"c8_{i}")
 
-        be.open_session("ab", SessionConfig(width=1280, height=832, instruction="Plan 5 detailed steps for GitHub", os_hint="macos"))
+        be.open_session("ab", SessionConfig(width=1280, height=832, instruction="Click the first button on screen", os_hint="macos"))
         t_ab0 = time.perf_counter()
         task = asyncio.create_task(be.step("ab", rgbs[0], 0, force_thinking=True))
         await asyncio.sleep(0.15)
@@ -148,6 +148,9 @@ async def run_bench(args: argparse.Namespace) -> dict:
             "c8_ok": len(c8_res) == 8 and all(not x.raw_error for x in c8_res),
             "c8_turns_per_s": round(8.0 / c8_wall, 2),
             "abort_ok": cancelled_ok and not r_after.raw_error,
+            "abort_cancelled": cancelled_ok,
+            "abort_after_action": r_after.action,
+            "abort_after_raw_error": r_after.raw_error,
             "abort_ms": ab_ms,
             "traj": traj,
         }

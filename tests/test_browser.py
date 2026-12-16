@@ -3,6 +3,7 @@ import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import socket
 import threading
+import time
 
 import websockets
 
@@ -74,6 +75,64 @@ def test_cdp_screencast_select_popup_and_nav() -> None:
             await b.execute_action({"action": "go_back"})
             assert "POP" in await b.evaluate_json("document.body.innerText")
         finally:
+            await b.close()
+            srv.shutdown()
+
+    asyncio.run(run())
+
+
+def test_stalled_navigation_reports_loading_without_blocking() -> None:
+    release = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/stall":
+                release.wait(timeout=10.0)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(
+                b'<!doctype html><html><body>'
+                b'<a id="hang" href="/stall" style="display:inline-block;padding:40px;background:#ddd">STALL</a>'
+                b'</body></html>'
+            )
+
+    port = _free_port()
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    async def run() -> None:
+        b = CDPBrowser(1280, 720, use_screencast=True)
+        await b.start()
+        try:
+            await b.navigate(f"http://127.0.0.1:{port}/")
+            box = await b.evaluate_json(
+                "(() => { const r = document.querySelector('#hang').getBoundingClientRect(); return {x:Math.round((r.left+r.right)/2), y:Math.round((r.top+r.bottom)/2)}; })()"
+            )
+            await b.execute_action({"action": "left_click", "x": box["x"], "y": box["y"]})
+            deadline = time.perf_counter() + 1.0
+            while not b._loading_frame and time.perf_counter() < deadline:
+                await asyncio.sleep(0.01)
+            assert b._loading_frame is True
+            await b.wait_cdp_settled(timeout_s=0.35)
+            assert b._loading_frame is True
+            assert "/stall" in b._navigating_url
+
+            t0 = time.perf_counter()
+            env = await b.get_env_state()
+            env_ms = (time.perf_counter() - t0) * 1000.0
+            assert "Status: navigating" in env and "/stall" in env
+            assert env_ms < 250.0, f"get_env_state blocked for {env_ms:.1f}ms during navigation"
+
+            await b.execute_action({"action": "go_back"})
+            assert b._loading_frame is False
+            assert await b.evaluate_json("1 + 1") == 2
+        finally:
+            release.set()
             await b.close()
             srv.shutdown()
 

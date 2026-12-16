@@ -171,6 +171,7 @@ class CDPBrowser:
         self._main_frame_id: str | None = None
         self._origin_host: str = ""
         self._loading_frame = False
+        self._navigating_url: str = ""
         self._settled_event = asyncio.Event()
         self._settled_event.set()
         self._frames: deque[tuple[int, float, bytes]] = deque(maxlen=max(1, ring_size))
@@ -206,6 +207,7 @@ class CDPBrowser:
         self._pending_net.clear()
         self._main_frame_id = None
         self._loading_frame = False
+        self._navigating_url = ""
         self._settled_event.set()
         self._frames.clear()
         self._frame_seq = 0
@@ -222,6 +224,10 @@ class CDPBrowser:
         await self.send("Page.enable")
         await self.send("Network.enable")
         await self.send("Page.setLifecycleEventsEnabled", {"enabled": True})
+        ft = await self.send("Page.getFrameTree")
+        frame_id = str(((ft.get("frameTree") or {}).get("frame") or {}).get("id") or "")
+        if frame_id:
+            self._main_frame_id = frame_id
         await self.send(
             "Emulation.setDeviceMetricsOverride",
             {"width": self.width, "height": self.height, "deviceScaleFactor": 1, "mobile": False},
@@ -310,6 +316,24 @@ class CDPBrowser:
 
     async def get_env_state(self) -> str:
         pages = self._list_page_targets()
+        tab_part = ""
+        if len(pages) > 1:
+            tab_bits = []
+            for idx, p in enumerate(pages, start=1):
+                mark = "*" if str(p["id"]) == self._active_target_id else ""
+                title = str(p.get("title") or p.get("url") or f"Tab{idx}")[:24]
+                tab_bits.append(f"[{idx}]{mark} {title}")
+            tab_part = f"Tabs: {' | '.join(tab_bits)} (switch: ctrl+tab)"
+        if self._loading_frame:
+            active_url = next(
+                (str(p.get("url", "")) for p in pages if str(p["id"]) == self._active_target_id),
+                "",
+            )
+            nav_parts = [f"URL: {self._navigating_url or active_url}"]
+            if tab_part:
+                nav_parts.append(tab_part)
+            nav_parts.append("Status: navigating")
+            return " | ".join(nav_parts)
         info = await self.evaluate_json(
             "(() => {"
             " const doc = document.documentElement;"
@@ -327,13 +351,8 @@ class CDPBrowser:
             "})()"
         ) or {}
         parts = [f"URL: {info.get('path', '')}"]
-        if len(pages) > 1:
-            tab_bits = []
-            for idx, p in enumerate(pages, start=1):
-                mark = "*" if str(p["id"]) == self._active_target_id else ""
-                title = str(p.get("title") or p.get("url") or f"Tab{idx}")[:24]
-                tab_bits.append(f"[{idx}]{mark} {title}")
-            parts.append(f"Tabs: {' | '.join(tab_bits)} (switch: ctrl+tab)")
+        if tab_part:
+            parts.append(tab_part)
         if info.get("scrollable"):
             parts.append(f"Scroll: {info.get('scroll_pct', 0)}%")
         focus_str = str(info.get("focus", "body"))
@@ -373,15 +392,30 @@ class CDPBrowser:
                 continue
             method = msg.get("method")
             params = msg.get("params") or {}
-            if method == "Page.frameStartedLoading":
+            if method == "Page.frameStartedNavigating":
+                fid = str(params.get("frameId", ""))
+                if self._main_frame_id is None or fid == self._main_frame_id:
+                    self._loading_frame = True
+                    self._navigating_url = str(params.get("url", ""))
+                    self._settled_event.clear()
+            elif method == "Page.frameStartedLoading":
                 fid = str(params.get("frameId", ""))
                 if self._main_frame_id is None or fid == self._main_frame_id:
                     self._loading_frame = True
                     self._settled_event.clear()
+            elif method == "Page.frameNavigated":
+                frame = params.get("frame") or {}
+                fid = str(frame.get("id", ""))
+                nav_url = str(frame.get("url", ""))
+                if nav_url and (self._main_frame_id is None or fid == self._main_frame_id):
+                    host = urlparse(nav_url).netloc
+                    if host:
+                        self._origin_host = host
             elif method in ("Page.loadEventFired", "Page.frameStoppedLoading"):
                 fid = str(params.get("frameId", ""))
                 if method == "Page.loadEventFired" or self._main_frame_id is None or fid == self._main_frame_id:
                     self._loading_frame = False
+                    self._navigating_url = ""
                     if not self._pending_net:
                         self._settled_event.set()
             elif method == "Network.requestWillBeSent":
@@ -415,19 +449,26 @@ class CDPBrowser:
                 if not self._pending_net and not self._loading_frame:
                     self._settled_event.set()
 
-    async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def send(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 15.0,
+    ) -> dict[str, Any]:
         assert self._ws is not None
         self._next_id += 1
         cid = self._next_id
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending_cmds[cid] = fut
         await self._ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
-        return await asyncio.wait_for(fut, timeout=15.0)
+        return await asyncio.wait_for(fut, timeout=timeout)
 
     async def navigate(self, url: str) -> None:
         self._origin_host = urlparse(url).netloc
         self._pending_net.clear()
         self._loading_frame = True
+        self._navigating_url = url
         self._settled_event.clear()
         self._min_capture_seq = self._frame_seq
         self._frame_event.clear()
@@ -446,10 +487,9 @@ class CDPBrowser:
                 cutoff = time.perf_counter() - timeout_s
                 for rid in [k for k, ts in self._pending_net.items() if ts <= cutoff]:
                     self._pending_net.pop(rid, None)
-                self._loading_frame = False
-                if not self._pending_net:
+                if not self._pending_net and not self._loading_frame:
                     self._settled_event.set()
-        if waited:
+        if waited and not self._loading_frame:
             try:
                 await asyncio.wait_for(
                     self.send(
@@ -538,7 +578,7 @@ class CDPBrowser:
         )
 
     async def _try_select_by_text(self, text: str) -> bool:
-        if not text:
+        if not text or self._loading_frame:
             return False
         res = await self.evaluate_json(
             f"((q) => {{"
@@ -561,7 +601,7 @@ class CDPBrowser:
 
     async def _try_select_by_key(self, token: str) -> bool:
         tl = token.strip().lower()
-        if not tl:
+        if not tl or self._loading_frame:
             return False
         res = await self.evaluate_json(
             f"((k) => {{"
@@ -748,7 +788,18 @@ class CDPBrowser:
                     raw_url = f"https://{raw_url}"
                 await self.navigate(raw_url)
         elif kind == "go_back":
-            await self.evaluate_json("history.back()")
+            if self._loading_frame:
+                await self.send("Page.stopLoading")
+                self._loading_frame = False
+                self._navigating_url = ""
+                if not self._pending_net:
+                    self._settled_event.set()
+            else:
+                hist = await self.send("Page.getNavigationHistory")
+                idx = int(hist.get("currentIndex", 0))
+                entries = hist.get("entries") or []
+                if idx > 0 and idx - 1 < len(entries):
+                    await self.send("Page.navigateToHistoryEntry", {"entryId": entries[idx - 1]["id"]})
             await self.wait_cdp_settled(timeout_s=2.0)
         elif kind == "key":
             raw_key = str(act.get("key", "")).strip()
@@ -861,11 +912,12 @@ async def run_stream_benchmark(
                 else:
                     settle_budget = 1.5 if args.task in ("workflow", "error_recovery") else 0.45
                     await browser.wait_cdp_settled(timeout_s=settle_budget)
-                    state_now = await browser.evaluate_json("window.__WORKFLOW_STATE__ || window.__TASK_STATE__")
-                    if state_now and state_now.get("spinner_visible"):
-                        spinner_turns += 1
-                    if state_now and state_now.get("done"):
-                        break
+                    if args.task != "url":
+                        state_now = await browser.evaluate_json("window.__WORKFLOW_STATE__ || window.__TASK_STATE__")
+                        if state_now and state_now.get("spinner_visible"):
+                            spinner_turns += 1
+                        if state_now and state_now.get("done"):
+                            break
 
                 rgb, cap_ms = await browser.capture_rgb()
                 cap_ms_list.append(cap_ms)
@@ -1051,9 +1103,12 @@ async def run_stream_benchmark(
                 final_rgb, _ = await browser.capture_rgb()
                 args.screenshot_out.parent.mkdir(parents=True, exist_ok=True)
                 Image.fromarray(final_rgb).save(args.screenshot_out, quality=90)
-            dom_metrics = await browser.evaluate_json(
-                "window.__PINEAPPLE_METRICS__ || window.__WORKFLOW_STATE__ || window.__TASK_STATE__ || {page_text: (document.body && document.body.innerText || '').slice(0, 600)}"
-            )
+            if browser._loading_frame:
+                dom_metrics = {"navigating_url": browser._navigating_url, "page_text": ""}
+            else:
+                dom_metrics = await browser.evaluate_json(
+                    "window.__PINEAPPLE_METRICS__ || window.__WORKFLOW_STATE__ || window.__TASK_STATE__ || {page_text: (document.body && document.body.innerText || '').slice(0, 600)}"
+                )
             return {
                 "mode": "pineapple_stream",
                 "task": args.task,

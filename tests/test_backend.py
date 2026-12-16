@@ -13,6 +13,7 @@ from pineapple.backend import (
     VLLMBackend,
     build_computer_use_tool,
     parse_action_args,
+    parse_compact_action,
 )
 from pineapple.protocol import (
     MSG_ACTION,
@@ -44,6 +45,9 @@ def test_tool_schema_and_action_parsing() -> None:
 
     term = parse_action_args({"action": "terminate", "status": "success", "result": "£12.29"}, 1280, 720, 4)
     assert term.done and term.result == "£12.29"
+
+    quoted_key = parse_compact_action('key("ArrowDown")', 1280, 720, 5)
+    assert quoted_key is not None and quoted_key.action == "key" and quoted_key.key == "ArrowDown"
 
 
 def test_vllm_backend_compound_and_constant_prefix() -> None:

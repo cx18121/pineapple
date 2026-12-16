@@ -265,9 +265,9 @@ def parse_compact_action(text: str, width: int, height: int, frame_id: int) -> A
     m = re.search(r'\btype\(\s*"([^"]*)"\s*\)', s)
     if m:
         return ActionResult(frame_id=frame_id, action="type", text=m.group(1))
-    m = re.search(r"\bkey\(\s*([A-Za-z0-9_+\-]+)\s*\)", s)
+    m = re.search(r"""\bkey\(\s*["']?([A-Za-z0-9_+\- ]+)["']?\s*\)""", s)
     if m:
-        return ActionResult(frame_id=frame_id, action="key", key=m.group(1))
+        return ActionResult(frame_id=frame_id, action="key", key=m.group(1).strip())
     m = re.search(r"\bscroll\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(-?\d{1,4})\s*\)", s)
     if m:
         px, py, nx, ny = norm_to_px(float(m.group(1)), float(m.group(2)), width, height)
