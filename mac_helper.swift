@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import CoreMedia
@@ -59,6 +60,66 @@ final class FrameStore: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 }
 
+final class AbortWatcher: @unchecked Sendable {
+    private let lock = NSLock()
+    private var abortedFlag = false
+    private(set) var hotkeyOk = false
+
+    func markAborted() {
+        lock.lock()
+        abortedFlag = true
+        lock.unlock()
+    }
+
+    func isAborted() -> Bool {
+        lock.lock()
+        let v = abortedFlag
+        lock.unlock()
+        return v
+    }
+
+    func start() {
+        let ready = DispatchSemaphore(value: 0)
+        let thread = Thread { [weak self] in
+            guard let self = self else { ready.signal(); return }
+            let mask: CGEventMask = 1 << CGEventType.keyDown.rawValue
+            let refcon = Unmanaged.passUnretained(self).toOpaque()
+            let cb: CGEventTapCallBack = { _, type, event, userInfo in
+                if type == .keyDown, let userInfo = userInfo {
+                    let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+                    let flags = event.flags
+                    let wantCmdShift = flags.contains(.maskCommand) && flags.contains(.maskShift)
+                    if keyCode == 47 && wantCmdShift {
+                        let watcher = Unmanaged<AbortWatcher>.fromOpaque(userInfo).takeUnretainedValue()
+                        watcher.markAborted()
+                    }
+                }
+                return Unmanaged.passUnretained(event)
+            }
+            guard let tap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .listenOnly,
+                eventsOfInterest: mask,
+                callback: cb,
+                userInfo: refcon
+            ) else {
+                self.hotkeyOk = false
+                ready.signal()
+                return
+            }
+            let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), src, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            self.hotkeyOk = true
+            ready.signal()
+            CFRunLoopRun()
+        }
+        thread.start()
+        _ = ready.wait(timeout: .now() + 1.0)
+    }
+}
+
 func writeAll(_ fd: Int32, _ data: Data) {
     data.withUnsafeBytes { raw in
         guard let ptr = raw.baseAddress else { return }
@@ -83,14 +144,19 @@ func currentMousePos() -> CGPoint {
 
 let eventSource = CGEventSource(stateID: .privateState)
 
-func postMouseClick(x: Double, y: Double, button: CGMouseButton, clickCount: Int64) {
+func postHover(x: Double, y: Double) {
     let pt = CGPoint(x: x, y: y)
-    let downType: CGEventType = (button == .right) ? .rightMouseDown : .leftMouseDown
-    let upType: CGEventType = (button == .right) ? .rightMouseUp : .leftMouseUp
     if let move = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
         move.flags = []
         move.post(tap: .cghidEventTap)
     }
+}
+
+func postMouseClick(x: Double, y: Double, button: CGMouseButton, clickCount: Int64) {
+    let pt = CGPoint(x: x, y: y)
+    let downType: CGEventType = (button == .right) ? .rightMouseDown : .leftMouseDown
+    let upType: CGEventType = (button == .right) ? .rightMouseUp : .leftMouseUp
+    postHover(x: x, y: y)
     for c in 1...clickCount {
         if let down = CGEvent(mouseEventSource: eventSource, mouseType: downType, mouseCursorPosition: pt, mouseButton: button) {
             down.flags = []
@@ -105,12 +171,33 @@ func postMouseClick(x: Double, y: Double, button: CGMouseButton, clickCount: Int
     }
 }
 
-func postScroll(x: Double, y: Double, dy: Int32) {
-    let pt = CGPoint(x: x, y: y)
-    if let move = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
-        move.flags = []
-        move.post(tap: .cghidEventTap)
+func postDrag(x1: Double, y1: Double, x2: Double, y2: Double) {
+    let p1 = CGPoint(x: x1, y: y1)
+    let p2 = CGPoint(x: x2, y: y2)
+    postHover(x: x1, y: y1)
+    usleep(15_000)
+    if let down = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left) {
+        down.flags = []
+        down.post(tap: .cghidEventTap)
     }
+    let steps = 12
+    for i in 1...steps {
+        let t = Double(i) / Double(steps)
+        let pt = CGPoint(x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t)
+        if let drag = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+            drag.flags = []
+            drag.post(tap: .cghidEventTap)
+        }
+        usleep(8_000)
+    }
+    if let up = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left) {
+        up.flags = []
+        up.post(tap: .cghidEventTap)
+    }
+}
+
+func postScroll(x: Double, y: Double, dy: Int32) {
+    postHover(x: x, y: y)
     if let ev = CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 1, wheel1: -dy, wheel2: 0, wheel3: 0) {
         ev.flags = []
         ev.post(tap: .cghidEventTap)
@@ -154,7 +241,46 @@ func postKey(_ code: CGKeyCode, flags: CGEventFlags = []) {
     }
 }
 
-func postText(_ text: String) {
+func snapshotPasteboard(_ pb: NSPasteboard) -> [[(NSPasteboard.PasteboardType, Data)]] {
+    var saved: [[(NSPasteboard.PasteboardType, Data)]] = []
+    for item in pb.pasteboardItems ?? [] {
+        var pairs: [(NSPasteboard.PasteboardType, Data)] = []
+        for t in item.types {
+            if let d = item.data(forType: t) {
+                pairs.append((t, d))
+            }
+        }
+        if !pairs.isEmpty { saved.append(pairs) }
+    }
+    return saved
+}
+
+func restorePasteboard(_ pb: NSPasteboard, _ saved: [[(NSPasteboard.PasteboardType, Data)]]) {
+    pb.clearContents()
+    guard !saved.isEmpty else { return }
+    var items: [NSPasteboardItem] = []
+    for pairs in saved {
+        let item = NSPasteboardItem()
+        for (t, d) in pairs {
+            item.setData(d, forType: t)
+        }
+        items.append(item)
+    }
+    pb.writeObjects(items)
+}
+
+func postTextViaClipboard(_ text: String) {
+    let pb = NSPasteboard.general
+    let saved = snapshotPasteboard(pb)
+    pb.clearContents()
+    pb.setString(text, forType: .string)
+    usleep(10_000)
+    postKey(9, flags: .maskCommand)
+    usleep(80_000)
+    restorePasteboard(pb, saved)
+}
+
+func postTextKeystrokes(_ text: String) {
     for ch in text {
         if ch == "\n" || ch == "\r" {
             postKey(36)
@@ -178,6 +304,21 @@ func postText(_ text: String) {
             }
         }
         usleep(4_000)
+    }
+}
+
+func postText(_ text: String, replace: Bool = false) {
+    if replace {
+        postKey(0, flags: .maskCommand)
+        usleep(20_000)
+        postKey(51)
+        usleep(20_000)
+    }
+    let needsPaste = text.count > 40 || text.contains("\n") || !text.allSatisfy({ $0.isASCII })
+    if needsPaste {
+        postTextViaClipboard(text)
+    } else {
+        postTextKeystrokes(text)
     }
 }
 
@@ -205,6 +346,24 @@ func postKeyCombo(_ combo: String) {
     postKey(code, flags: flags)
 }
 
+func currentEnvState() -> String {
+    let ws = NSWorkspace.shared
+    let active = ws.frontmostApplication?.localizedName ?? "Unknown"
+    let apps = ws.runningApplications
+        .filter { $0.activationPolicy == .regular }
+        .compactMap { $0.localizedName }
+    let uniqueApps = Array(NSOrderedSet(array: apps)).compactMap { $0 as? String }.prefix(6)
+    return "Active app: \(active) | Open apps: \(uniqueApps.joined(separator: ", "))"
+}
+
+func jsonEscape(_ s: String) -> String {
+    if let d = try? JSONSerialization.data(withJSONObject: [s]),
+       let str = String(data: d, encoding: .utf8), str.count >= 2 {
+        return String(str.dropFirst().dropLast())
+    }
+    return "\"\""
+}
+
 let reqW = CommandLine.arguments.count > 1 ? (Int(CommandLine.arguments[1]) ?? 1280) : 1280
 let reqH = CommandLine.arguments.count > 2 ? (Int(CommandLine.arguments[2]) ?? 832) : 832
 
@@ -212,6 +371,11 @@ let mainId = CGMainDisplayID()
 let bounds = CGDisplayBounds(mainId)
 let screenOk = CGPreflightScreenCaptureAccess()
 let axOk = AXIsProcessTrusted()
+
+let abortWatcher = AbortWatcher()
+if axOk {
+    abortWatcher.start()
+}
 
 let store = FrameStore()
 var activeStream: SCStream? = nil
@@ -255,13 +419,17 @@ if screenOk {
 }
 
 while let line = readLine() {
-    let parts = line.split(separator: " ", maxSplits: 4).map(String.init)
+    let parts = line.split(separator: " ", maxSplits: 5).map(String.init)
     guard let cmd = parts.first else { continue }
     switch cmd {
     case "INFO":
         let snap = store.snapshot()
-        let errJson = setupError.map { "\"\($0.replacingOccurrences(of: "\"", with: "'"))\"" } ?? "null"
-        writeLine("{\"cap_w\":\(snap.0),\"cap_h\":\(snap.1),\"logical_w\":\(Int(bounds.width)),\"logical_h\":\(Int(bounds.height)),\"screen_ok\":\(screenOk),\"ax_ok\":\(axOk),\"error\":\(errJson)}")
+        let errJson = setupError.map { jsonEscape($0) } ?? "null"
+        writeLine("{\"cap_w\":\(snap.0),\"cap_h\":\(snap.1),\"logical_w\":\(Int(bounds.width)),\"logical_h\":\(Int(bounds.height)),\"screen_ok\":\(screenOk),\"ax_ok\":\(axOk),\"hotkey_ok\":\(abortWatcher.hotkeyOk),\"error\":\(errJson)}")
+    case "ENV_STATE":
+        writeLine("{\"state\":\(jsonEscape(currentEnvState()))}")
+    case "ABORT_STATUS":
+        writeLine("{\"aborted\":\(abortWatcher.isAborted()),\"hotkey_ok\":\(abortWatcher.hotkeyOk)}")
     case "FRAME":
         let (w, h, seq, data) = store.snapshot()
         var hdr = Data(capacity: 16)
@@ -272,6 +440,11 @@ while let line = readLine() {
     case "MOUSE_POS":
         let pt = currentMousePos()
         writeLine("{\"x\":\(Int(pt.x)),\"y\":\(Int(pt.y))}")
+    case "HOVER":
+        if parts.count >= 3, let x = Double(parts[1]), let y = Double(parts[2]) {
+            postHover(x: x, y: y)
+        }
+        writeLine("OK")
     case "CLICK":
         if parts.count >= 3, let x = Double(parts[1]), let y = Double(parts[2]) {
             postMouseClick(x: x, y: y, button: .left, clickCount: 1)
@@ -287,17 +460,23 @@ while let line = readLine() {
             postMouseClick(x: x, y: y, button: .right, clickCount: 1)
         }
         writeLine("OK")
-    case "TYPE":
+    case "DRAG":
+        if parts.count >= 5, let x1 = Double(parts[1]), let y1 = Double(parts[2]),
+           let x2 = Double(parts[3]), let y2 = Double(parts[4]) {
+            postDrag(x1: x1, y1: y1, x2: x2, y2: y2)
+        }
+        writeLine("OK")
+    case "TYPE", "TYPE_REPLACE":
         if parts.count >= 4, let x = Double(parts[1]), let y = Double(parts[2]),
            let raw = Data(base64Encoded: parts[3]), let txt = String(data: raw, encoding: .utf8) {
             postMouseClick(x: x, y: y, button: .left, clickCount: 1)
             usleep(30_000)
-            postText(txt)
+            postText(txt, replace: cmd == "TYPE_REPLACE")
         }
         writeLine("OK")
-    case "TYPE_RAW":
+    case "TYPE_RAW", "TYPE_RAW_REPLACE":
         if parts.count >= 2, let raw = Data(base64Encoded: parts[1]), let txt = String(data: raw, encoding: .utf8) {
-            postText(txt)
+            postText(txt, replace: cmd == "TYPE_RAW_REPLACE")
         }
         writeLine("OK")
     case "KEY":

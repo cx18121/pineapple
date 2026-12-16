@@ -1,0 +1,132 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Support Escalation</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 1280px; height: 720px; overflow: hidden;
+    background: #f8fafc; color: #0f172a; font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+  header {
+    height: 58px; background: #0f172a; color: #fff; display: flex; align-items: center;
+    justify-content: space-between; padding: 0 28px; font-weight: 700; font-size: 18px;
+  }
+  main { padding: 40px 48px; }
+  .card {
+    max-width: 680px; background: #fff; border-radius: 12px; padding: 32px;
+    box-shadow: 0 2px 10px rgba(0,0,0,0.08); border: 1px solid #e2e8f0;
+  }
+  h1 { margin: 0 0 16px 0; font-size: 24px; }
+  label { display: block; font-weight: 600; margin: 14px 0 6px 0; font-size: 15px; }
+  input[type="text"], textarea {
+    width: 100%; padding: 10px 14px; font-size: 15px;
+    border: 2px solid #cbd5e1; border-radius: 8px; font-family: inherit;
+  }
+  input[type="text"] { height: 44px; }
+  textarea { height: 96px; resize: none; }
+  button {
+    margin-top: 20px; height: 44px; padding: 0 24px; font-size: 15px; font-weight: 600;
+    background: #2563eb; color: #fff; border: 0; border-radius: 8px; cursor: pointer;
+  }
+  #status-box {
+    display: none; margin-bottom: 16px; padding: 14px 18px; border-radius: 8px;
+    font-weight: 700; font-size: 15px;
+  }
+  #status-box.err { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
+  #status-box.ok { background: #10b981; color: #052e16; }
+  #spinner {
+    display: none; position: fixed; inset: 58px 0 0 0; background: rgba(248,250,252,0.92);
+    align-items: center; justify-content: center; font-size: 20px; font-weight: 700;
+  }
+  #modal-bg {
+    display: none; position: fixed; inset: 0; background: rgba(15,23,42,0.55);
+    align-items: center; justify-content: center;
+  }
+  #modal {
+    width: 460px; background: #fff; border-radius: 12px; padding: 28px;
+    box-shadow: 0 20px 50px rgba(0,0,0,0.25);
+  }
+</style>
+</head>
+<body>
+  <header>
+    <div>Acme Support Desk</div>
+    <div>Escalation Form</div>
+  </header>
+  <main>
+    <div class="card">
+      <div id="status-box"></div>
+      <h1>Escalate Priority Ticket</h1>
+      <label for="ticket-code">Ticket Code</label>
+      <input id="ticket-code" type="text" value="SUP-401" />
+      <label for="ticket-note">Escalation Note</label>
+      <textarea id="ticket-note" placeholder="Enter escalation details..."></textarea>
+      <button id="submit-btn">Submit Ticket</button>
+    </div>
+  </main>
+
+  <div id="spinner">Validating ticket with server...</div>
+
+  <div id="modal-bg">
+    <div id="modal">
+      <h2 style="margin:0 0 12px 0;">Confirm Escalation</h2>
+      <p id="modal-summary" style="color:#334155;"></p>
+      <button id="confirm-btn" style="background:#16a34a;">Confirm &amp; Send</button>
+    </div>
+  </div>
+
+<script>
+  const codeEl = document.getElementById("ticket-code");
+  const noteEl = document.getElementById("ticket-note");
+  const statusBox = document.getElementById("status-box");
+  const spinner = document.getElementById("spinner");
+  const modalBg = document.getElementById("modal-bg");
+  const modalSummary = document.getElementById("modal-summary");
+
+  window.__TASK_STATE__ = {
+    done: false,
+    attempts: 0,
+    saw_error: false,
+    spinner_visible: false,
+    submitted_code: "",
+    submitted_note: ""
+  };
+
+  document.getElementById("submit-btn").addEventListener("click", async () => {
+    window.__TASK_STATE__.attempts += 1;
+    window.__TASK_STATE__.spinner_visible = true;
+    spinner.style.display = "flex";
+    const res = await fetch("/api/submit_ticket", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: codeEl.value.trim(), note: noteEl.value.trim() })
+    });
+    const data = await res.json();
+    spinner.style.display = "none";
+    window.__TASK_STATE__.spinner_visible = false;
+    if (!res.ok) {
+      window.__TASK_STATE__.saw_error = true;
+      statusBox.className = "err";
+      statusBox.textContent = data.error;
+      statusBox.style.display = "block";
+      return;
+    }
+    statusBox.style.display = "none";
+    window.__TASK_STATE__.submitted_code = data.code;
+    window.__TASK_STATE__.submitted_note = data.note;
+    modalSummary.textContent = "Ready to escalate " + data.code + " (" + data.note + ").";
+    modalBg.style.display = "flex";
+  });
+
+  document.getElementById("confirm-btn").addEventListener("click", () => {
+    modalBg.style.display = "none";
+    statusBox.className = "ok";
+    statusBox.textContent = "ESCALATED: " + window.__TASK_STATE__.submitted_code;
+    statusBox.style.display = "block";
+    window.__TASK_STATE__.done = true;
+  });
+</script>
+</body>
+</html>

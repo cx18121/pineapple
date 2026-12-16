@@ -31,6 +31,8 @@ COMPUTER_USE_TOOL: dict[str, Any] = {
                         "left_click",
                         "double_click",
                         "right_click",
+                        "hover",
+                        "drag",
                         "type",
                         "key",
                         "scroll",
@@ -44,7 +46,14 @@ COMPUTER_USE_TOOL: dict[str, Any] = {
                     "minItems": 2,
                     "maxItems": 2,
                 },
+                "end_coordinate": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2,
+                },
                 "text": {"type": "string"},
+                "replace": {"type": "boolean"},
                 "keys": {"type": "array", "items": {"type": "string"}},
                 "pixels": {"type": "number"},
                 "status": {"type": "string", "enum": ["success", "failure"]},
@@ -58,6 +67,8 @@ COMPACT_ACTION_REGEX = (
     r"(click\(\d{1,4},\d{1,4}\)"
     r"|double_click\(\d{1,4},\d{1,4}\)"
     r"|right_click\(\d{1,4},\d{1,4}\)"
+    r"|hover\(\d{1,4},\d{1,4}\)"
+    r"|drag\(\d{1,4},\d{1,4},\d{1,4},\d{1,4}\)"
     r"|type\(\d{1,4},\d{1,4},\"[^\"\\]{1,200}\"\)"
     r"|type\(\"[^\"\\]{1,200}\"\)"
     r"|key\([A-Za-z0-9_+\-]{1,32}\)"
@@ -90,7 +101,7 @@ def build_system_prompt(action_format: str, os_hint: str) -> str:
         return (
             f"{core}\n"
             "Output ONLY one compact action with no surrounding text:\n"
-            "click(x,y) | double_click(x,y) | right_click(x,y) | type(x,y,\"text\") | type(\"text\") | key(Name) | scroll(x,y,dy) | wait() | done()"
+            "click(x,y) | double_click(x,y) | right_click(x,y) | hover(x,y) | drag(x1,y1,x2,y2) | type(x,y,\"text\") | type(\"text\") | key(Name) | scroll(x,y,dy) | wait() | done()"
         )
     return f"{core}\nEmit exactly one computer_use tool call per turn."
 
@@ -118,7 +129,12 @@ class ActionResult:
     y: int = 0
     norm_x: int = 0
     norm_y: int = 0
+    end_x: int = 0
+    end_y: int = 0
+    norm_end_x: int = 0
+    norm_end_y: int = 0
     text: str = ""
+    replace: bool = False
     key: str = ""
     scroll_dy: int = 0
     done: bool = False
@@ -154,6 +170,7 @@ class SessionBackend(Protocol):
         canvas_rgb: np.ndarray,
         frame_id: int,
         force_thinking: bool = False,
+        env_state: str = "",
     ) -> ActionResult: ...
     def close_session(self, session_id: str) -> None: ...
     async def close(self) -> None: ...
@@ -190,11 +207,27 @@ def parse_xml_tool_call(text: str) -> dict[str, Any] | None:
 
 def parse_compact_action(text: str, width: int, height: int, frame_id: int) -> ActionResult | None:
     s = text.strip()
-    m = re.search(r"\b(click|double_click|right_click)\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\)", s)
+    m = re.search(r"\b(click|double_click|right_click|hover)\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\)", s)
     if m:
         verb = "left_click" if m.group(1) == "click" else m.group(1)
         px, py, nx, ny = norm_to_px(float(m.group(2)), float(m.group(3)), width, height)
         return ActionResult(frame_id=frame_id, action=verb, x=px, y=py, norm_x=nx, norm_y=ny)
+    m = re.search(r"\bdrag\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\)", s)
+    if m:
+        px, py, nx, ny = norm_to_px(float(m.group(1)), float(m.group(2)), width, height)
+        ex, ey, enx, eny = norm_to_px(float(m.group(3)), float(m.group(4)), width, height)
+        return ActionResult(
+            frame_id=frame_id,
+            action="drag",
+            x=px,
+            y=py,
+            norm_x=nx,
+            norm_y=ny,
+            end_x=ex,
+            end_y=ey,
+            norm_end_x=enx,
+            norm_end_y=eny,
+        )
     m = re.search(r'\btype\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*"([^"]*)"\s*\)', s)
     if m:
         px, py, nx, ny = norm_to_px(float(m.group(1)), float(m.group(2)), width, height)
@@ -223,11 +256,21 @@ def parse_action_args(
     frame_id: int,
 ) -> ActionResult:
     act = str(args.get("action", "wait"))
+    if act == "mouse_move":
+        act = "hover"
     coord = args.get("coordinate")
     px_x, px_y, nx, ny = 0, 0, 0, 0
-    if isinstance(coord, list) and len(coord) == 2:
+    has_coord = isinstance(coord, list) and len(coord) == 2
+    if has_coord:
         px_x, px_y, nx, ny = norm_to_px(float(coord[0]), float(coord[1]), width, height)
+    end_coord = args.get("end_coordinate") or args.get("to_coordinate")
+    ex, ey, enx, eny = 0, 0, 0, 0
+    if isinstance(end_coord, list) and len(end_coord) == 2:
+        ex, ey, enx, eny = norm_to_px(float(end_coord[0]), float(end_coord[1]), width, height)
+    if act == "type" and has_coord:
+        act = "type_at"
     text = str(args.get("text") or "")
+    replace_flag = bool(args.get("replace", False))
     keys = args.get("keys")
     key = "+".join(str(k) for k in keys) if isinstance(keys, list) else str(keys or "")
     scroll_dy = int(round(float(args.get("pixels") or 0)))
@@ -240,7 +283,12 @@ def parse_action_args(
         y=px_y,
         norm_x=nx,
         norm_y=ny,
+        end_x=ex,
+        end_y=ey,
+        norm_end_x=enx,
+        norm_end_y=eny,
         text=text,
+        replace=replace_flag,
         key=key,
         scroll_dy=scroll_dy,
         done=done,
@@ -334,6 +382,7 @@ class VLLMBackend:
         canvas_rgb: np.ndarray,
         frame_id: int,
         force_thinking: bool = False,
+        env_state: str = "",
     ) -> ActionResult:
         t_start = time.perf_counter()
         sess = self._sessions[session_id]
@@ -356,9 +405,10 @@ class VLLMBackend:
         use_thinking = cfg.thinking or bool(escalation_reason)
         img_url = await asyncio.to_thread(encode_jpeg_data_url, canvas_rgb, self.jpeg_quality)
 
+        env_prefix = f"[{env_state.strip()}]\n" if env_state.strip() else ""
         if cfg.stateless_single_frame:
             user_suffix = "Emit one compact action." if compact else "Emit one computer_use call."
-            prompt_text = f"Task: {cfg.instruction}\n{user_suffix}"
+            prompt_text = f"{env_prefix}Task: {cfg.instruction}\n{user_suffix}"
             request_messages: list[dict[str, Any]] = [
                 {"role": "system", "content": sess.sys_prompt},
                 {
@@ -372,14 +422,15 @@ class VLLMBackend:
         else:
             fold_old_screenshots(sess.messages, cfg.fold_threshold, cfg.fold_chunk)
             if sess.step_count == 0:
-                prompt_text = f"Task: {cfg.instruction}"
+                prompt_text = f"{env_prefix}Task: {cfg.instruction}"
             elif revisits >= 1:
                 prompt_text = (
-                    f"Visual state revisited ({revisits} prior matches): recent actions produced no net forward progress. "
+                    f"{env_prefix}Visual state revisited ({revisits} prior matches): recent actions produced no net forward progress. "
                     "Diagnose why from the current screen and switch to a different strategy."
                 )
             else:
-                prompt_text = "Next action." if compact else "Current screen. Emit the next computer_use call."
+                base_next = "Next action." if compact else "Current screen. Emit the next computer_use call."
+                prompt_text = f"{env_prefix}{base_next}"
             if sess.pending_error:
                 prompt_text = f"{sess.pending_error}\n{prompt_text}"
                 sess.pending_error = ""
@@ -609,6 +660,7 @@ class MockTargetBackend:
         canvas_rgb: np.ndarray,
         frame_id: int,
         force_thinking: bool = False,
+        env_state: str = "",
     ) -> ActionResult:
         t0 = time.perf_counter()
         red_mask = (

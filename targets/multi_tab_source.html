@@ -1,0 +1,48 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Billing Ledger</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 1280px; height: 720px; overflow: hidden;
+    background: #f8fafc; color: #0f172a; font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+  header {
+    height: 58px; background: #0f172a; color: #fff; display: flex; align-items: center;
+    justify-content: space-between; padding: 0 28px; font-weight: 700; font-size: 18px;
+  }
+  main { padding: 48px; }
+  .card {
+    max-width: 640px; background: #fff; border-radius: 12px; padding: 32px;
+    box-shadow: 0 2px 10px rgba(0,0,0,0.08); border: 1px solid #e2e8f0;
+  }
+  h1 { margin: 0 0 20px 0; font-size: 24px; }
+  .row {
+    display: flex; justify-content: space-between; padding: 14px 0;
+    border-bottom: 1px solid #e2e8f0; font-size: 18px;
+  }
+  .val { font-weight: 700; font-family: ui-monospace, Menlo, monospace; color: #1d4ed8; }
+  .hint { margin-top: 20px; color: #475569; font-size: 15px; }
+</style>
+</head>
+<body>
+  <header>
+    <div>Acme Billing Ledger</div>
+    <div>Source Tab</div>
+  </header>
+  <main>
+    <div class="card">
+      <h1>Pending Q4 Invoice</h1>
+      <div class="row"><span>Customer</span><span class="val">Orion Robotics</span></div>
+      <div class="row"><span>Reference Code</span><span class="val" id="ref-code">INV-8842-ZETA</span></div>
+      <div class="row"><span>Total Due (USD)</span><span class="val" id="amount-val">4750</span></div>
+      <div class="hint">Copy these exact values into the Reconciliation Form tab.</div>
+    </div>
+  </main>
+<script>
+  window.__TASK_STATE__ = { done: false, page: "source" };
+</script>
+</body>
+</html>

@@ -20,6 +20,7 @@ MSG_FULL_FRAME = 3
 MSG_ACTION = 4
 MSG_INTERRUPT = 5
 MSG_READY = 6
+MSG_ENV_STATE = 7
 
 HEADER_STRUCT = struct.Struct("!4sBB")
 TILE_DELTA_STRUCT = struct.Struct("!IHBB")
@@ -54,7 +55,7 @@ def unpack_msg(data: bytes) -> tuple[int, Any]:
     if magic != MAGIC or ver != VERSION:
         raise ValueError(f"Invalid header magic={magic!r} ver={ver}")
     body = data[HEADER_STRUCT.size:]
-    if msg_type in (MSG_OPEN, MSG_ACTION, MSG_READY):
+    if msg_type in (MSG_OPEN, MSG_ACTION, MSG_READY, MSG_ENV_STATE):
         return msg_type, json.loads(body.decode("utf-8"))
     if msg_type == MSG_INTERRUPT:
         return msg_type, {}

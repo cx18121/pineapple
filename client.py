@@ -26,6 +26,7 @@ import websockets
 from backend import SessionConfig, VLLMBackend
 from protocol import (
     MSG_ACTION,
+    MSG_ENV_STATE,
     MSG_OPEN,
     MSG_READY,
     compute_dirty_tiles,
@@ -110,6 +111,28 @@ def start_target_http_server(search_delay_s: float = 0.6, save_delay_s: float = 
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if self.path == "/api/submit_ticket":
+                time.sleep(0.35)
+                n = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(n).decode("utf-8"))
+                code = str(req.get("code", "")).strip()
+                note = str(req.get("note", "")).strip()
+                if code == "SUP-401-URGENT" and "café ✓" in note:
+                    body = json.dumps({"ok": True, "code": code, "note": note}).encode("utf-8")
+                    self.send_response(200)
+                else:
+                    body = json.dumps(
+                        {
+                            "ok": False,
+                            "error": "Validation error: Ticket code must be SUP-401-URGENT and note must include 'café ✓'.",
+                        }
+                    ).encode("utf-8")
+                    self.send_response(422)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             self.send_response(404)
             self.end_headers()
 
@@ -127,6 +150,9 @@ class CDPBrowser:
         self.chrome_path = chrome_path or find_chromium_binary()
         self._proc: subprocess.Popen[bytes] | None = None
         self._tmpdir: str | None = None
+        self._cdp_port: int = 0
+        self._active_target_id: str = ""
+        self._tab_order: list[str] = []
         self._ws: Any = None
         self._reader_task: asyncio.Task[None] | None = None
         self._next_id = 0
@@ -138,10 +164,52 @@ class CDPBrowser:
         self._settled_event = asyncio.Event()
         self._settled_event.set()
 
+    def _list_page_targets(self) -> list[dict[str, Any]]:
+        pages = httpx.get(f"http://127.0.0.1:{self._cdp_port}/json/list", timeout=2.0).json()
+        page_list = [p for p in pages if p.get("type") == "page" and p.get("webSocketDebuggerUrl")]
+        by_id = {str(p["id"]): p for p in page_list}
+        self._tab_order = [tid for tid in self._tab_order if tid in by_id]
+        for p in page_list:
+            tid = str(p["id"])
+            if tid not in self._tab_order:
+                self._tab_order.append(tid)
+        return [by_id[tid] for tid in self._tab_order]
+
+    async def _attach_target(self, target_id: str, ws_url: str, page_url: str = "") -> None:
+        if self._reader_task is not None:
+            self._reader_task.cancel()
+            try:
+                await self._reader_task
+            except asyncio.CancelledError:
+                pass
+            self._reader_task = None
+        if self._ws is not None:
+            await self._ws.close()
+            self._ws = None
+        self._pending_cmds.clear()
+        self._pending_net.clear()
+        self._main_frame_id = None
+        self._loading_frame = False
+        self._settled_event.set()
+        if page_url:
+            self._origin_host = urlparse(page_url).netloc
+
+        self._active_target_id = target_id
+        self._ws = await websockets.connect(ws_url, max_size=32 * 1024 * 1024)
+        self._reader_task = asyncio.create_task(self._read_loop())
+        await self.send("Page.enable")
+        await self.send("Network.enable")
+        await self.send("Page.setLifecycleEventsEnabled", {"enabled": True})
+        await self.send(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": self.width, "height": self.height, "deviceScaleFactor": 1, "mobile": False},
+        )
+
     async def start(self) -> None:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
+        self._cdp_port = port
         self._tmpdir = tempfile.mkdtemp(prefix="pineapple_cdp_")
         cmd = [
             self.chrome_path,
@@ -159,28 +227,79 @@ class CDPBrowser:
             cmd.insert(1, "--headless=new")
         self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        ws_url: str | None = None
+        first_page: dict[str, Any] | None = None
         for _ in range(80):
             try:
-                pages = httpx.get(f"http://127.0.0.1:{port}/json/list", timeout=1.0).json()
-                page = next((p for p in pages if p.get("type") == "page"), None)
-                if page:
-                    ws_url = str(page["webSocketDebuggerUrl"])
+                pages = self._list_page_targets()
+                if pages:
+                    first_page = pages[0]
                     break
             except Exception:
                 await asyncio.sleep(0.05)
-        if not ws_url:
+        if not first_page:
             raise RuntimeError("Chromium CDP failed to expose a page target")
 
-        self._ws = await websockets.connect(ws_url, max_size=32 * 1024 * 1024)
-        self._reader_task = asyncio.create_task(self._read_loop())
-        await self.send("Page.enable")
-        await self.send("Network.enable")
-        await self.send("Page.setLifecycleEventsEnabled", {"enabled": True})
-        await self.send(
-            "Emulation.setDeviceMetricsOverride",
-            {"width": self.width, "height": self.height, "deviceScaleFactor": 1, "mobile": False},
-        )
+        await self._attach_target(str(first_page["id"]), str(first_page["webSocketDebuggerUrl"]))
+
+    async def open_tab(self, url: str) -> None:
+        created = await self.send("Target.createTarget", {"url": "about:blank"})
+        new_id = str(created["targetId"])
+        target_info: dict[str, Any] | None = None
+        for _ in range(40):
+            pages = self._list_page_targets()
+            target_info = next((p for p in pages if str(p["id"]) == new_id), None)
+            if target_info is not None:
+                break
+            await asyncio.sleep(0.05)
+        if target_info is None:
+            raise RuntimeError(f"Failed to discover new CDP tab {new_id}")
+        await self.send("Target.activateTarget", {"targetId": new_id})
+        await self._attach_target(new_id, str(target_info["webSocketDebuggerUrl"]), page_url=url)
+        await self.navigate(url)
+
+    async def switch_tab(self, delta: int = 0, index_1based: int | None = None) -> bool:
+        pages = self._list_page_targets()
+        if len(pages) <= 1:
+            return False
+        ids = [str(p["id"]) for p in pages]
+        if index_1based is not None:
+            idx = max(0, min(len(pages) - 1, index_1based - 1))
+        else:
+            cur = ids.index(self._active_target_id) if self._active_target_id in ids else 0
+            idx = (cur + delta) % len(pages)
+        target = pages[idx]
+        tid = str(target["id"])
+        if tid == self._active_target_id:
+            return False
+        await self.send("Target.activateTarget", {"targetId": tid})
+        await self._attach_target(tid, str(target["webSocketDebuggerUrl"]), page_url=str(target.get("url", "")))
+        await self.wait_cdp_settled(timeout_s=1.0)
+        return True
+
+    async def get_env_state(self) -> str:
+        pages = self._list_page_targets()
+        info = await self.evaluate_json(
+            "(() => {"
+            " const doc = document.documentElement;"
+            " const maxS = Math.max(0, (doc.scrollHeight || 0) - window.innerHeight);"
+            " const pct = maxS > 0 ? Math.round((window.scrollY / maxS) * 100) : 0;"
+            " const ae = document.activeElement;"
+            " const tag = ae ? (ae.tagName.toLowerCase() + (ae.id ? '#' + ae.id : '')) : 'none';"
+            " return {path: location.pathname || location.href, scroll_pct: pct, scrollable: maxS > 20, focus: tag};"
+            "})()"
+        ) or {}
+        parts = [f"URL: {info.get('path', '')}"]
+        if len(pages) > 1:
+            tab_bits = []
+            for idx, p in enumerate(pages, start=1):
+                mark = "*" if str(p["id"]) == self._active_target_id else ""
+                title = str(p.get("title") or p.get("url") or f"Tab{idx}")[:24]
+                tab_bits.append(f"[{idx}]{mark} {title}")
+            parts.append(f"Tabs: {' | '.join(tab_bits)} (switch: ctrl+tab)")
+        if info.get("scrollable"):
+            parts.append(f"Scroll: {info.get('scroll_pct', 0)}%")
+        parts.append(f"Focus: {info.get('focus', 'body')}")
+        return " | ".join(parts)
 
     async def close(self) -> None:
         if self._reader_task is not None:
@@ -285,6 +404,24 @@ class CDPBrowser:
         res = await self.send("Runtime.evaluate", {"expression": expr, "returnByValue": True})
         return (res.get("result") or {}).get("value")
 
+    async def _select_all_and_clear(self) -> None:
+        await self.send(
+            "Input.dispatchKeyEvent",
+            {"type": "keyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "commands": ["selectAll"]},
+        )
+        await self.send(
+            "Input.dispatchKeyEvent",
+            {"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65},
+        )
+        await self.send(
+            "Input.dispatchKeyEvent",
+            {"type": "keyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8},
+        )
+        await self.send(
+            "Input.dispatchKeyEvent",
+            {"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8},
+        )
+
     async def execute_action(self, act: dict[str, Any]) -> float:
         t0 = time.perf_counter()
         kind = str(act.get("action", "wait"))
@@ -308,39 +445,109 @@ class CDPBrowser:
                     )
                 )
             await asyncio.gather(*tasks)
+        elif kind == "hover":
+            await self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+            await asyncio.sleep(0.03)
+        elif kind == "drag":
+            ex = int(act.get("end_x", x))
+            ey = int(act.get("end_y", y))
+            await self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+            await self.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1},
+            )
+            steps = 10
+            for i in range(1, steps + 1):
+                t = i / steps
+                mx = int(round(x + (ex - x) * t))
+                my = int(round(y + (ey - y) * t))
+                await self.send(
+                    "Input.dispatchMouseEvent",
+                    {"type": "mouseMoved", "x": mx, "y": my, "button": "left", "buttons": 1},
+                )
+                await asyncio.sleep(0.008)
+            await self.send(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseReleased", "x": ex, "y": ey, "button": "left", "buttons": 0, "clickCount": 1},
+            )
         elif kind == "type_at":
             await asyncio.gather(
                 self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}),
                 self.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}),
                 self.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}),
             )
+            if act.get("replace"):
+                await self._select_all_and_clear()
             text = str(act.get("text", ""))
             if text:
                 await self.send("Input.insertText", {"text": text})
         elif kind == "type":
+            if act.get("replace"):
+                await self._select_all_and_clear()
             text = str(act.get("text", ""))
             if text:
                 await self.send("Input.insertText", {"text": text})
         elif kind == "key":
-            key_name = str(act.get("key", ""))
-            if key_name:
-                key_map = {"Return": "Enter", "Enter": "Enter", "Escape": "Escape", "Tab": "Tab", "BackSpace": "Backspace"}
-                mapped = key_map.get(key_name, key_name)
-                await self.send("Input.dispatchKeyEvent", {"type": "keyDown", "key": mapped})
-                await self.send("Input.dispatchKeyEvent", {"type": "keyUp", "key": mapped})
+            raw_key = str(act.get("key", "")).strip()
+            combo = raw_key.lower()
+            if combo in ("ctrl+tab", "control+tab", "cmd+shift+]"):
+                await self.switch_tab(delta=1)
+            elif combo in ("ctrl+shift+tab", "control+shift+tab", "cmd+shift+["):
+                await self.switch_tab(delta=-1)
+            elif len(combo) >= 5 and combo[:-1] in ("cmd+", "ctrl+", "alt+", "meta+", "super+") and combo[-1].isdigit():
+                await self.switch_tab(index_1based=int(combo[-1]))
+            elif combo in ("cmd+a", "ctrl+a", "control+a", "meta+a"):
+                await self.send(
+                    "Input.dispatchKeyEvent",
+                    {"type": "keyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "commands": ["selectAll"]},
+                )
+                await self.send(
+                    "Input.dispatchKeyEvent",
+                    {"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65},
+                )
+            elif raw_key:
+                vk_map = {
+                    "return": ("Enter", "Enter", 13),
+                    "enter": ("Enter", "Enter", 13),
+                    "escape": ("Escape", "Escape", 27),
+                    "esc": ("Escape", "Escape", 27),
+                    "tab": ("Tab", "Tab", 9),
+                    "backspace": ("Backspace", "Backspace", 8),
+                    "delete": ("Delete", "Delete", 46),
+                    "pagedown": ("PageDown", "PageDown", 34),
+                    "pageup": ("PageUp", "PageUp", 33),
+                    "down": ("ArrowDown", "ArrowDown", 40),
+                    "up": ("ArrowUp", "ArrowUp", 38),
+                }
+                k_name, k_code, vk = vk_map.get(combo, (raw_key, raw_key, 0))
+                ev_down: dict[str, Any] = {"type": "keyDown", "key": k_name, "code": k_code}
+                ev_up: dict[str, Any] = {"type": "keyUp", "key": k_name, "code": k_code}
+                if vk:
+                    ev_down["windowsVirtualKeyCode"] = vk
+                    ev_up["windowsVirtualKeyCode"] = vk
+                await self.send("Input.dispatchKeyEvent", ev_down)
+                await self.send("Input.dispatchKeyEvent", ev_up)
         elif kind == "scroll":
             dy = int(act.get("scroll_dy", 0))
             await self.send("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": x or 640, "y": y or 360, "deltaX": 0, "deltaY": dy})
+            await asyncio.sleep(0.05)
         elif kind == "wait":
             await asyncio.sleep(0.15)
         return (time.perf_counter() - t0) * 1000.0
 
 
-async def run_stream_benchmark(args: argparse.Namespace, target_url: str, instruction: str) -> dict[str, Any]:
+async def run_stream_benchmark(
+    args: argparse.Namespace,
+    target_url: str,
+    instruction: str,
+    extra_tab_urls: list[str] | None = None,
+) -> dict[str, Any]:
     browser = CDPBrowser(width=args.width, height=args.height)
     await browser.start()
     try:
         await browser.navigate(target_url)
+        for extra_url in extra_tab_urls or []:
+            await browser.open_tab(extra_url)
         async with websockets.connect(args.server_url, max_size=32 * 1024 * 1024) as ws:
             await ws.send(
                 pack_json_msg(
@@ -380,22 +587,23 @@ async def run_stream_benchmark(args: argparse.Namespace, target_url: str, instru
 
             for step_idx in range(args.max_steps):
                 s0 = time.perf_counter()
-                if args.task == "workflow":
-                    await browser.wait_cdp_settled(timeout_s=1.5)
-                    wf_now = await browser.evaluate_json("window.__WORKFLOW_STATE__")
-                    if wf_now and wf_now.get("spinner_visible"):
-                        spinner_turns += 1
-                    if wf_now and wf_now.get("done"):
-                        break
-                elif args.task == "moving_target":
+                if args.task == "moving_target":
                     mt_now = await browser.evaluate_json("window.__PINEAPPLE_METRICS__")
                     if mt_now and mt_now.get("done"):
                         break
-                elif args.task == "url":
-                    await browser.wait_cdp_settled(timeout_s=1.0)
+                else:
+                    await browser.wait_cdp_settled(timeout_s=1.5)
+                    state_now = await browser.evaluate_json("window.__WORKFLOW_STATE__ || window.__TASK_STATE__")
+                    if state_now and state_now.get("spinner_visible"):
+                        spinner_turns += 1
+                    if state_now and state_now.get("done"):
+                        break
 
                 rgb, cap_ms = await browser.capture_rgb()
                 cap_ms_list.append(cap_ms)
+                if args.task != "moving_target" and not args.stateless:
+                    env_text = await browser.get_env_state()
+                    await ws.send(pack_json_msg(MSG_ENV_STATE, {"state": env_text}))
 
                 d0 = time.perf_counter()
                 coords, tiles, dirty_ratio = compute_dirty_tiles(prev_rgb, rgb, tile_size=args.tile_size)
@@ -457,7 +665,7 @@ async def run_stream_benchmark(args: argparse.Namespace, target_url: str, instru
                 args.screenshot_out.parent.mkdir(parents=True, exist_ok=True)
                 Image.fromarray(final_rgb).save(args.screenshot_out, quality=90)
             dom_metrics = await browser.evaluate_json(
-                "window.__PINEAPPLE_METRICS__ || window.__WORKFLOW_STATE__ || {page_text: (document.body && document.body.innerText || '').slice(0, 600)}"
+                "window.__PINEAPPLE_METRICS__ || window.__WORKFLOW_STATE__ || window.__TASK_STATE__ || {page_text: (document.body && document.body.innerText || '').slice(0, 600)}"
             )
             return {
                 "mode": "pineapple_stream",
@@ -559,7 +767,11 @@ async def run_turnbased_baseline(args: argparse.Namespace, target_url: str, inst
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["stream", "turnbased"], default="stream")
-    parser.add_argument("--task", choices=["moving_target", "workflow", "url"], default="moving_target")
+    parser.add_argument(
+        "--task",
+        choices=["moving_target", "workflow", "multi_tab", "scroll_hover", "drag_slider", "error_recovery", "url"],
+        default="moving_target",
+    )
     parser.add_argument("--url", default="")
     parser.add_argument("--instruction", default="")
     parser.add_argument("--server-url", default="ws://127.0.0.1:8765")
@@ -580,6 +792,7 @@ def main() -> None:
     args = parser.parse_args()
 
     http_srv = None
+    extra_tabs: list[str] = []
     try:
         if args.task == "url":
             if not args.url or not args.instruction:
@@ -591,15 +804,42 @@ def main() -> None:
             if args.task == "moving_target":
                 url = f"{base_http}/moving_target.html?rounds={args.rounds}"
                 instruction = "Click the red TARGET button immediately. If the green COMPLETE banner is shown, call terminate with status success."
-            else:
+            elif args.task == "workflow":
                 url = f"{base_http}/workflow_app.html"
                 instruction = (
                     "Search for 'Phoenix', click Edit on order ORD-204 (Phoenix Cloud), "
                     "select Approved, click Save Changes, and once the green SAVED banner appears call terminate with status success."
                 )
+            elif args.task == "multi_tab":
+                url = f"{base_http}/multi_tab_source.html"
+                extra_tabs = [f"{base_http}/multi_tab_form.html"]
+                instruction = (
+                    "Switch to the Billing Ledger tab (ctrl+tab) to read the Reference Code and Total Due USD, "
+                    "then switch back to the Reconciliation Form tab, replace the pre-filled values in both inputs, "
+                    "click Submit Reconciliation, and once the green RECONCILED banner appears call terminate with status success."
+                )
+            elif args.task == "scroll_hover":
+                url = f"{base_http}/long_scroll_hover.html"
+                instruction = (
+                    "Scroll down the fleet table to find node prod-eu-west-34 (Degraded), hover over its Actions menu "
+                    "to reveal Restart Node, click Restart Node, and once the green RESTARTED banner appears call terminate with status success."
+                )
+            elif args.task == "drag_slider":
+                url = f"{base_http}/drag_slider.html"
+                instruction = (
+                    "Drag the 'Deploy v2.4' card from the To Do column into the Done column, drag the Canary Traffic slider thumb to 75%, "
+                    "and once the green BOARD UPDATED banner appears call terminate with status success."
+                )
+            else:
+                url = f"{base_http}/error_recovery_form.html"
+                instruction = (
+                    "Submit the priority ticket form. If a validation error appears, read the exact requirements, "
+                    "update Ticket Code and Escalation Note accordingly, resubmit, click Confirm & Send in the modal, "
+                    "and once the green ESCALATED banner appears call terminate with status success."
+                )
 
         if args.mode == "stream":
-            result = asyncio.run(run_stream_benchmark(args, url, instruction))
+            result = asyncio.run(run_stream_benchmark(args, url, instruction, extra_tab_urls=extra_tabs))
         else:
             result = asyncio.run(run_turnbased_baseline(args, url, instruction))
     finally:

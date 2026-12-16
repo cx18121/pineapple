@@ -5,7 +5,6 @@ import asyncio
 import base64
 from datetime import datetime
 import json
-import math
 from pathlib import Path
 import statistics
 import struct
@@ -19,6 +18,7 @@ import websockets
 
 from protocol import (
     MSG_ACTION,
+    MSG_ENV_STATE,
     MSG_INTERRUPT,
     MSG_OPEN,
     MSG_READY,
@@ -55,6 +55,8 @@ def ensure_mac_helper() -> Path:
             "CoreVideo",
             "-framework",
             "ApplicationServices",
+            "-framework",
+            "AppKit",
         ],
         check=True,
     )
@@ -77,11 +79,16 @@ def save_annotated_frame(
     ann = img.copy()
     draw = ImageDraw.Draw(ann)
     kind = str(act.get("action", "wait"))
-    if kind in ("left_click", "double_click", "right_click", "type_at", "scroll"):
+    if kind in ("left_click", "double_click", "right_click", "hover", "type_at", "scroll", "drag"):
         r = 16
         draw.ellipse((cap_x - r, cap_y - r, cap_x + r, cap_y + r), outline=(255, 0, 128), width=4)
         draw.line((cap_x - 24, cap_y, cap_x + 24, cap_y), fill=(0, 255, 255), width=2)
         draw.line((cap_x, cap_y - 24, cap_x, cap_y + 24), fill=(0, 255, 255), width=2)
+        if kind == "drag":
+            ex = int(act.get("end_x", cap_x))
+            ey = int(act.get("end_y", cap_y))
+            draw.line((cap_x, cap_y, ex, ey), fill=(255, 200, 0), width=4)
+            draw.ellipse((ex - 10, ey - 10, ex + 10, ey + 10), outline=(0, 255, 128), width=4)
     label = f"s{step_idx} {'S2' if act.get('thinking_used') else 'S1'} {kind} ({act.get('norm_x')},{act.get('norm_y')}) {act.get('text') or act.get('key') or ''}"
     draw.rectangle((8, 8, min(rgb.shape[1] - 8, 8 + len(label) * 7 + 16), 34), fill=(15, 23, 42))
     draw.text((16, 14), label[:140], fill=(255, 255, 255))
@@ -155,6 +162,14 @@ class MacDesktop:
         self._write_cmd("INFO")
         return json.loads(self._read_line())
 
+    def env_state(self) -> str:
+        self._write_cmd("ENV_STATE")
+        return str(json.loads(self._read_line()).get("state", ""))
+
+    def abort_status(self) -> dict[str, Any]:
+        self._write_cmd("ABORT_STATUS")
+        return json.loads(self._read_line())
+
     def mouse_pos(self) -> tuple[int, int]:
         self._write_cmd("MOUSE_POS")
         d = json.loads(self._read_line())
@@ -193,14 +208,25 @@ class MacDesktop:
             self._write_cmd(f"RIGHT_CLICK {lx} {ly}")
             self._read_line()
             moved_to = (lx, ly)
+        elif kind == "hover":
+            self._write_cmd(f"HOVER {lx} {ly}")
+            self._read_line()
+            moved_to = (lx, ly)
+        elif kind == "drag":
+            ex, ey = self.map_to_logical(int(act.get("end_x", 0)), int(act.get("end_y", 0)))
+            self._write_cmd(f"DRAG {lx} {ly} {ex} {ey}")
+            self._read_line()
+            moved_to = (ex, ey)
         elif kind == "type_at":
             b64 = base64.b64encode(str(act.get("text", "")).encode("utf-8")).decode("ascii")
-            self._write_cmd(f"TYPE {lx} {ly} {b64}")
+            cmd = "TYPE_REPLACE" if act.get("replace") else "TYPE"
+            self._write_cmd(f"{cmd} {lx} {ly} {b64}")
             self._read_line()
             moved_to = (lx, ly)
         elif kind == "type":
             b64 = base64.b64encode(str(act.get("text", "")).encode("utf-8")).decode("ascii")
-            self._write_cmd(f"TYPE_RAW {b64}")
+            cmd = "TYPE_RAW_REPLACE" if act.get("replace") else "TYPE_RAW"
+            self._write_cmd(f"{cmd} {b64}")
             self._read_line()
         elif kind == "key":
             key = str(act.get("key", "")).strip()
@@ -263,7 +289,6 @@ async def run_mac_session(args: argparse.Namespace) -> dict[str, Any]:
 
             prev_rgb: np.ndarray | None = None
             pre_action_rgb: np.ndarray | None = None
-            last_agent_mouse: tuple[int, int] | None = None
             bytes_sent = 0
             s1_steps = 0
             s2_steps = 0
@@ -306,17 +331,17 @@ async def run_mac_session(args: argparse.Namespace) -> dict[str, Any]:
 
             with trace_path.open("w", encoding="utf-8") as trace_f:
                 for step_idx in range(args.max_steps):
-                    if not args.dry_run and last_agent_mouse is not None:
-                        mx, my = desktop.mouse_pos()
-                        dist = math.hypot(mx - last_agent_mouse[0], my - last_agent_mouse[1])
-                        if dist > args.takeover_px:
-                            await ws.send(pack_json_msg(MSG_INTERRUPT, {}))
-                            aborted_by_user = True
-                            print(f"[step {step_idx}] HUMAN TAKEOVER ({dist:.0f}px) -> stopping.", flush=True)
-                            break
+                    if not args.dry_run and desktop.abort_status().get("aborted"):
+                        await ws.send(pack_json_msg(MSG_INTERRUPT, {}))
+                        aborted_by_user = True
+                        print(f"[step {step_idx}] ABORT HOTKEY (Cmd+Shift+.) -> stopping.", flush=True)
+                        break
 
                     rgb, seq, cap_ms, coords, tiles, dirty_ratio = await capture_settled_frame(pre_action_rgb, prev_rgb)
                     cap_ms_list.append(cap_ms)
+                    env_text = desktop.env_state()
+                    if env_text:
+                        await ws.send(pack_json_msg(MSG_ENV_STATE, {"state": env_text}))
 
                     force_thinking = (
                         prev_rgb is not None
@@ -373,19 +398,15 @@ async def run_mac_session(args: argparse.Namespace) -> dict[str, Any]:
                     exec_ms = 0.0
                     executed = False
                     if not act.get("done") and not args.dry_run:
-                        if last_agent_mouse is not None:
-                            mx, my = desktop.mouse_pos()
-                            if math.hypot(mx - last_agent_mouse[0], my - last_agent_mouse[1]) > args.takeover_px:
-                                await ws.send(pack_json_msg(MSG_INTERRUPT, {}))
-                                aborted_by_user = True
-                                print("[takeover] mouse moved mid-turn -> stopping.", flush=True)
-                                break
+                        if desktop.abort_status().get("aborted"):
+                            await ws.send(pack_json_msg(MSG_INTERRUPT, {}))
+                            aborted_by_user = True
+                            print("[abort] Cmd+Shift+. pressed mid-turn -> stopping.", flush=True)
+                            break
                         await asyncio.sleep(0.02)
                         pre_action_rgb, _, _ = desktop.capture_rgb()
-                        moved_to, exec_ms = desktop.execute_action(act)
+                        _, exec_ms = desktop.execute_action(act)
                         executed = True
-                        if moved_to is not None:
-                            last_agent_mouse = moved_to
 
                     record = {
                         "step": step_idx,
@@ -469,7 +490,6 @@ def main() -> None:
     parser.add_argument("--max-steps", type=int, default=40)
     parser.add_argument("--wait-change-ms", type=int, default=350)
     parser.add_argument("--settle-ms", type=int, default=180)
-    parser.add_argument("--takeover-px", type=float, default=80.0)
     args = parser.parse_args()
 
     try:

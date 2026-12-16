@@ -12,6 +12,7 @@ from backend import MockTargetBackend, SessionBackend, SessionConfig, VLLMBacken
 from protocol import (
     FullFramePacket,
     MSG_ACTION,
+    MSG_ENV_STATE,
     MSG_FULL_FRAME,
     MSG_INTERRUPT,
     MSG_OPEN,
@@ -33,7 +34,8 @@ class PineappleServer:
         session_id = uuid.uuid4().hex[:12]
         canvas: np.ndarray | None = None
         config: SessionConfig | None = None
-        pending: tuple[np.ndarray, int, bool] | None = None
+        latest_env_state = ""
+        pending: tuple[np.ndarray, int, bool, str] | None = None
         pending_event = asyncio.Event()
         stop_event = asyncio.Event()
         active_task: asyncio.Task[None] | None = None
@@ -49,12 +51,13 @@ class PineappleServer:
                 pending = None
                 if item is None:
                     continue
-                frame_rgb, frame_id, force_think = item
+                frame_rgb, frame_id, force_think, env_text = item
                 result = await self.backend.step(
                     session_id,
                     frame_rgb,
                     frame_id,
                     force_think,
+                    env_state=env_text,
                 )
                 if not stop_event.is_set():
                     await ws.send(pack_json_msg(MSG_ACTION, result.to_dict()))
@@ -80,17 +83,19 @@ class PineappleServer:
                     self.backend.open_session(session_id, config)
                     active_task = asyncio.create_task(worker())
                     await ws.send(pack_json_msg(MSG_READY, {"session_id": session_id}))
+                elif msg_type == MSG_ENV_STATE:
+                    latest_env_state = str(payload.get("state", ""))
                 elif msg_type == MSG_FULL_FRAME:
                     assert isinstance(payload, FullFramePacket)
                     assert config is not None
                     canvas = decode_full_frame(payload)
-                    pending = (canvas.copy(), payload.frame_id, payload.force_thinking)
+                    pending = (canvas.copy(), payload.frame_id, payload.force_thinking, latest_env_state)
                     pending_event.set()
                 elif msg_type == MSG_TILE_DELTA:
                     assert isinstance(payload, TileDeltaPacket)
                     assert canvas is not None and config is not None
                     apply_tile_delta(canvas, payload)
-                    pending = (canvas.copy(), payload.frame_id, payload.force_thinking)
+                    pending = (canvas.copy(), payload.frame_id, payload.force_thinking, latest_env_state)
                     pending_event.set()
                 elif msg_type == MSG_INTERRUPT:
                     pending = None

@@ -1,0 +1,102 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Fleet Nodes Catalog</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 1280px;
+    background: #f8fafc; color: #0f172a; font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+  header {
+    position: sticky; top: 0; z-index: 20; height: 58px; background: #0f172a; color: #fff;
+    display: flex; align-items: center; justify-content: space-between; padding: 0 28px; font-weight: 700; font-size: 18px;
+  }
+  main { padding: 24px 28px 120px 28px; }
+  #banner {
+    display: none; margin-bottom: 16px; padding: 14px 18px; border-radius: 8px;
+    background: #10b981; color: #052e16; font-weight: 700; font-size: 16px;
+  }
+  table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 10px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
+  th, td { text-align: left; padding: 18px 20px; border-bottom: 1px solid #e2e8f0; font-size: 15px; }
+  th { background: #f1f5f9; font-weight: 700; }
+  .menu-wrap { position: relative; display: inline-block; }
+  .menu-trigger {
+    background: #e2e8f0; color: #0f172a; padding: 8px 14px; border-radius: 6px;
+    font-weight: 600; cursor: default; user-select: none;
+  }
+  .menu-pop {
+    display: none; position: absolute; right: 0; top: 36px; z-index: 15;
+    background: #fff; border: 1px solid #cbd5e1; border-radius: 8px;
+    box-shadow: 0 10px 24px rgba(0,0,0,0.16); min-width: 160px; padding: 6px;
+  }
+  .menu-wrap.open .menu-pop { display: block; }
+  .menu-item {
+    display: block; width: 100%; text-align: left; padding: 8px 12px; border: 0;
+    background: transparent; font-size: 14px; font-weight: 600; color: #0f172a;
+    border-radius: 6px; cursor: pointer;
+  }
+  .menu-item:hover { background: #eff6ff; color: #1d4ed8; }
+</style>
+</head>
+<body>
+  <header>
+    <div>Acme Cluster Console</div>
+    <div>40 Fleet Nodes (scroll down to inspect all)</div>
+  </header>
+  <main>
+    <div id="banner"></div>
+    <table>
+      <thead>
+        <tr><th>Node</th><th>Region</th><th>Status</th><th>Actions (hover to open)</th></tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </main>
+<script>
+  const tbody = document.getElementById("rows");
+  const banner = document.getElementById("banner");
+  window.__TASK_STATE__ = { done: false, hovered_target: false, restarted_node: "" };
+
+  for (let i = 1; i <= 40; i++) {
+    const num = String(i).padStart(2, "0");
+    const region = i <= 20 ? "us-east" : "eu-west";
+    const name = "prod-" + region + "-" + num;
+    const status = i === 34 ? "Degraded" : "Healthy";
+    const tr = document.createElement("tr");
+    tr.dataset.node = name;
+    tr.innerHTML =
+      "<td><strong>" + name + "</strong></td>" +
+      "<td>" + region + "</td>" +
+      "<td class='st'>" + status + "</td>" +
+      "<td><div class='menu-wrap' data-node='" + name + "'>" +
+        "<div class='menu-trigger'>Actions &#9662;</div>" +
+        "<div class='menu-pop'>" +
+          "<button class='menu-item logs-btn'>View Logs</button>" +
+          "<button class='menu-item restart-btn'>Restart Node</button>" +
+        "</div>" +
+      "</div></td>";
+    const wrap = tr.querySelector(".menu-wrap");
+    wrap.addEventListener("mouseenter", () => {
+      document.querySelectorAll(".menu-wrap.open").forEach(el => { if (el !== wrap) el.classList.remove("open"); });
+      wrap.classList.add("open");
+      if (name === "prod-eu-west-34") {
+        window.__TASK_STATE__.hovered_target = true;
+      }
+    });
+    tr.querySelector(".restart-btn").addEventListener("click", () => {
+      tr.querySelector(".st").textContent = "Restarted";
+      wrap.classList.remove("open");
+      window.__TASK_STATE__.restarted_node = name;
+      if (name === "prod-eu-west-34") {
+        banner.textContent = "RESTARTED: prod-eu-west-34";
+        banner.style.display = "block";
+        window.__TASK_STATE__.done = true;
+      }
+    });
+    tbody.appendChild(tr);
+  }
+</script>
+</body>
+</html>

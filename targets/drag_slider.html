@@ -1,0 +1,154 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Sprint Board & Capacity</title>
+<style>
+  * { box-sizing: border-box; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 1280px; height: 720px; overflow: hidden;
+    background: #f8fafc; color: #0f172a; font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+  header {
+    height: 58px; background: #0f172a; color: #fff; display: flex; align-items: center;
+    justify-content: space-between; padding: 0 28px; font-weight: 700; font-size: 18px;
+  }
+  main { padding: 28px 36px; }
+  #banner {
+    display: none; margin-bottom: 16px; padding: 14px 18px; border-radius: 8px;
+    background: #10b981; color: #052e16; font-weight: 700; font-size: 16px;
+  }
+  .board { display: flex; gap: 36px; margin-bottom: 36px; }
+  .col {
+    flex: 1; min-height: 270px; background: #e2e8f0; border-radius: 12px; padding: 18px;
+    border: 2px dashed #94a3b8;
+  }
+  .col h2 { margin: 0 0 14px 0; font-size: 18px; }
+  .card {
+    background: #fff; border-radius: 10px; padding: 18px 20px; margin-bottom: 12px;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.1); font-weight: 700; font-size: 16px;
+    cursor: grab; border-left: 5px solid #2563eb;
+  }
+  .card.dragging { opacity: 0.85; position: fixed; z-index: 50; width: 420px; pointer-events: none; }
+  .slider-box {
+    background: #fff; border-radius: 12px; padding: 24px 28px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.08); border: 1px solid #e2e8f0;
+  }
+  .slider-head { display: flex; justify-content: space-between; font-weight: 700; font-size: 17px; margin-bottom: 22px; }
+  #slider-track {
+    position: relative; width: 100%; height: 14px; background: #cbd5e1; border-radius: 999px;
+  }
+  #slider-fill {
+    position: absolute; left: 0; top: 0; height: 14px; background: #2563eb; border-radius: 999px; width: 20%;
+  }
+  #slider-thumb {
+    position: absolute; top: -11px; left: 20%; width: 36px; height: 36px; margin-left: -18px;
+    background: #1d4ed8; border: 3px solid #fff; border-radius: 50%;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.25); cursor: grab;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <div>Acme Release Board</div>
+    <div>Drag Card &amp; Adjust Traffic Slider</div>
+  </header>
+  <main>
+    <div id="banner"></div>
+    <div class="board">
+      <div class="col" id="col-todo">
+        <h2>To Do</h2>
+        <div class="card" id="card-deploy">Deploy v2.4</div>
+        <div class="card" id="card-docs">Update Changelog</div>
+      </div>
+      <div class="col" id="col-done">
+        <h2>Done</h2>
+      </div>
+    </div>
+    <div class="slider-box">
+      <div class="slider-head">
+        <span>Canary Traffic Target (drag slider to 75%)</span>
+        <span id="slider-val">20%</span>
+      </div>
+      <div id="slider-track">
+        <div id="slider-fill"></div>
+        <div id="slider-thumb"></div>
+      </div>
+    </div>
+  </main>
+<script>
+  const card = document.getElementById("card-deploy");
+  const colDone = document.getElementById("col-done");
+  const track = document.getElementById("slider-track");
+  const fill = document.getElementById("slider-fill");
+  const thumb = document.getElementById("slider-thumb");
+  const valEl = document.getElementById("slider-val");
+  const banner = document.getElementById("banner");
+
+  window.__TASK_STATE__ = { done: false, card_in_done: false, slider_value: 20 };
+
+  function syncDone() {
+    const ok = window.__TASK_STATE__.card_in_done &&
+      window.__TASK_STATE__.slider_value >= 68 &&
+      window.__TASK_STATE__.slider_value <= 82;
+    window.__TASK_STATE__.done = ok;
+    if (ok) {
+      banner.textContent = "BOARD UPDATED: Deploy v2.4 Done & Traffic " + window.__TASK_STATE__.slider_value + "%";
+      banner.style.display = "block";
+    }
+  }
+
+  let dragMode = null;
+  let cardOffX = 0, cardOffY = 0;
+
+  card.addEventListener("mousedown", (e) => {
+    dragMode = "card";
+    const r = card.getBoundingClientRect();
+    cardOffX = e.clientX - r.left;
+    cardOffY = e.clientY - r.top;
+    card.classList.add("dragging");
+    card.style.left = (e.clientX - cardOffX) + "px";
+    card.style.top = (e.clientY - cardOffY) + "px";
+  });
+
+  function updateSlider(clientX) {
+    const r = track.getBoundingClientRect();
+    const pct = Math.max(0, Math.min(100, Math.round(((clientX - r.left) / r.width) * 100)));
+    fill.style.width = pct + "%";
+    thumb.style.left = pct + "%";
+    valEl.textContent = pct + "%";
+    window.__TASK_STATE__.slider_value = pct;
+    syncDone();
+  }
+
+  thumb.addEventListener("mousedown", (e) => {
+    dragMode = "slider";
+    updateSlider(e.clientX);
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (dragMode === "card") {
+      card.style.left = (e.clientX - cardOffX) + "px";
+      card.style.top = (e.clientY - cardOffY) + "px";
+    } else if (dragMode === "slider") {
+      updateSlider(e.clientX);
+    }
+  });
+
+  window.addEventListener("mouseup", (e) => {
+    if (dragMode === "card") {
+      card.classList.remove("dragging");
+      card.style.left = "";
+      card.style.top = "";
+      const dr = colDone.getBoundingClientRect();
+      if (e.clientX >= dr.left && e.clientX <= dr.right && e.clientY >= dr.top && e.clientY <= dr.bottom) {
+        colDone.appendChild(card);
+        window.__TASK_STATE__.card_in_done = true;
+        syncDone();
+      }
+    }
+    dragMode = null;
+  });
+</script>
+</body>
+</html>
