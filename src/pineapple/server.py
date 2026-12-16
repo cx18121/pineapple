@@ -9,6 +9,7 @@ import numpy as np
 import websockets
 
 from pineapple.backend import MockTargetBackend, SessionBackend, SessionConfig, VLLMBackend
+from pineapple.engine import DEFAULT_DFLASH_MODEL, EngineConfig, InProcVLLMBackend
 from pineapple.protocol import (
     FullFramePacket,
     MSG_ACTION,
@@ -91,8 +92,7 @@ class PineappleServer:
                         stateless_single_frame=bool(payload.get("stateless_single_frame", False)),
                         action_format=str(payload.get("action_format", "tool")),
                         os_hint=str(payload.get("os_hint", "browser")),
-                        fold_threshold=int(payload.get("fold_threshold", 16)),
-                        fold_chunk=int(payload.get("fold_chunk", 10)),
+                        rollover_token_limit=int(payload.get("rollover_token_limit", 48_000)),
                     )
                     canvas = np.zeros((config.height, config.width, 3), dtype=np.uint8)
                     self.backend.open_session(session_id, config)
@@ -154,18 +154,40 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--backend", choices=["vllm", "mock"], default="vllm")
+    parser.add_argument("--backend", choices=["vllm", "vllm-inproc", "mock"], default="vllm")
     parser.add_argument("--vllm-url", default="http://127.0.0.1:8000")
     parser.add_argument("--model", default="nvidia/Qwen3.8-27B-NVFP4")
     parser.add_argument("--s1-vllm-url", default=None)
     parser.add_argument("--s1-model", default=None)
     parser.add_argument("--s1-entropy-threshold", type=float, default=0.85)
     parser.add_argument("--reasoning-effort", choices=["low", "medium", "xhigh"], default="low")
+    parser.add_argument("--spec-mode", choices=["dflash2", "mtp", "none"], default="dflash2")
+    parser.add_argument("--dflash-model", default=DEFAULT_DFLASH_MODEL)
+    parser.add_argument("--max-model-len", type=int, default=65536)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.90)
+    parser.add_argument("--max-num-seqs", type=int, default=16)
+    parser.add_argument("--prefix-match-unit", type=int, default=None)
+    parser.add_argument("--mamba-shared-prefix-checkpoint", action="store_true")
     args = parser.parse_args()
 
     backend: SessionBackend
     if args.backend == "mock":
         backend = MockTargetBackend()
+    elif args.backend == "vllm-inproc":
+        backend = InProcVLLMBackend(
+            EngineConfig(
+                model=args.model,
+                max_model_len=args.max_model_len,
+                gpu_memory_utilization=args.gpu_memory_utilization,
+                max_num_seqs=args.max_num_seqs,
+                spec_mode=args.spec_mode,
+                dflash_model=args.dflash_model,
+                prefix_match_unit=args.prefix_match_unit,
+                enable_mamba_shared_prefix_checkpoint=args.mamba_shared_prefix_checkpoint,
+                reasoning_effort=args.reasoning_effort,
+                s1_entropy_threshold=args.s1_entropy_threshold,
+            )
+        )
     else:
         backend = VLLMBackend(
             base_url=args.vllm_url,

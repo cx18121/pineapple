@@ -292,8 +292,7 @@ async def run_mac_session(args: argparse.Namespace) -> dict[str, Any]:
                         "stateless_single_frame": args.stateless,
                         "action_format": args.action_format,
                         "os_hint": "macos",
-                        "fold_threshold": 16,
-                        "fold_chunk": 10,
+                        "rollover_token_limit": 48_000,
                     },
                 )
             )

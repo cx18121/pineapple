@@ -134,8 +134,7 @@ class SessionConfig:
     stateless_single_frame: bool = False
     action_format: str = "tool"
     os_hint: str = "browser"
-    fold_threshold: int = 16
-    fold_chunk: int = 10
+    rollover_token_limit: int = 48_000
     max_tokens_act: int = 192
     max_tokens_think: int = 1024
 
@@ -343,18 +342,88 @@ def parse_action_args(
     )
 
 
-def fold_old_screenshots(messages: list[dict[str, Any]], fold_threshold: int, fold_chunk: int) -> None:
-    image_slots: list[tuple[int, int]] = []
-    for m_idx, msg in enumerate(messages):
-        content = msg.get("content")
-        if msg.get("role") == "user" and isinstance(content, list):
-            for p_idx, part in enumerate(content):
-                if isinstance(part, dict) and part.get("type") == "image_url":
-                    image_slots.append((m_idx, p_idx))
-    if len(image_slots) <= fold_threshold:
-        return
-    for m_idx, p_idx in image_slots[:fold_chunk]:
-        messages[m_idx]["content"][p_idx] = {"type": "text", "text": "[Image omitted]"}
+def build_rollover_summary(sess: _VLLMSession) -> str:
+    bits = [f"Context rolled over cleanly at step {sess.step_count}."]
+    if sess.recent_actions:
+        bits.append(f"Recent actions: {' -> '.join(sess.recent_actions[-6:])}.")
+    if sess.s2_plan_tail:
+        bits.append(f"Prior plan: {sess.s2_plan_tail}")
+    bits.append("Re-verify current state from this screen and continue the task.")
+    return " ".join(bits)
+
+
+def split_think_and_content(raw_text: str) -> tuple[str, str]:
+    if "</think>" in raw_text:
+        head, tail = raw_text.split("</think>", 1)
+        head = head.split("<think>", 1)[-1]
+        return head.strip(), tail.strip()
+    return "", raw_text.strip()
+
+
+def select_escalation_reason(
+    sess: _VLLMSession,
+    revisits: int,
+    step_changed: float,
+    force_thinking: bool,
+    entropy_threshold: float,
+    dual_model: bool,
+    rollover_due: bool,
+) -> str:
+    cfg = sess.config
+    if cfg.stateless_single_frame:
+        return ""
+    if rollover_due:
+        return "context_rollover"
+    if sess.pending_error:
+        return "parse_recovery"
+    if sess.repeat_streak >= 2:
+        return f"action_repeat:{sess.repeat_streak}"
+    if revisits >= 2:
+        return f"state_revisit:{revisits}"
+    if sess.last_entropy >= entropy_threshold:
+        return f"high_entropy:{sess.last_entropy:.2f}"
+    if force_thinking or (dual_model and sess.step_count > 0 and step_changed >= 0.45):
+        return "transition"
+    if sess.step_count == 0 and (cfg.os_hint == "macos" or dual_model):
+        return "initial_plan"
+    return ""
+
+
+def build_stateful_prompt_text(
+    sess: _VLLMSession,
+    env_prefix: str,
+    revisits: int,
+    compact: bool,
+    rollover_summary: str = "",
+) -> str:
+    cfg = sess.config
+    if rollover_summary:
+        prompt_text = f"{env_prefix}Task: {cfg.instruction}\n{rollover_summary}"
+    elif sess.step_count == 0:
+        prompt_text = f"{env_prefix}Task: {cfg.instruction}"
+    elif sess.repeat_streak >= 2:
+        alt_hint = (
+            " (for example open_app to switch/launch apps, or a different control)"
+            if cfg.os_hint == "macos"
+            else " (click a different control, scroll, or use a keyboard shortcut)"
+        )
+        prompt_text = (
+            f"{env_prefix}Action loop detected: you already ran {sess.last_action_summary} "
+            f"{sess.repeat_streak} times in a row without advancing the task. "
+            f"Do NOT repeat that action; pick a different strategy{alt_hint}."
+        )
+    elif revisits >= 2:
+        prompt_text = (
+            f"{env_prefix}Screen appears unchanged after {sess.last_action_summary or 'the last action'} "
+            f"({revisits} prior matches). Verify whether the screen already reflects your action "
+            "(such as a moved cursor or loading tab) before changing strategy."
+        )
+    else:
+        base_next = "Next action." if compact else "Current screen. Emit the next computer_use call."
+        prompt_text = f"{env_prefix}{base_next}"
+    if sess.pending_error:
+        prompt_text = f"{sess.pending_error}\n{prompt_text}"
+    return prompt_text
 
 
 def extract_plan_tail(reasoning: str, max_chars: int = 240) -> str:
@@ -411,8 +480,11 @@ class _VLLMSession:
     config: SessionConfig
     sys_prompt: str
     messages: list[dict[str, Any]] = field(default_factory=list)
+    images: list[Image.Image] = field(default_factory=list)
     state_tracker: VisualStateTracker = field(default_factory=VisualStateTracker)
     step_count: int = 0
+    last_prompt_tokens: int = 0
+    rollover_count: int = 0
     last_entropy: float = 0.0
     pending_error: str = ""
     recent_actions: list[str] = field(default_factory=list)
@@ -420,6 +492,178 @@ class _VLLMSession:
     last_action_sig: tuple[Any, ...] | None = None
     last_action_summary: str = ""
     repeat_streak: int = 0
+
+
+def commit_and_build_action(
+    sess: _VLLMSession,
+    frame_id: int,
+    compact: bool,
+    use_xml_jump: bool,
+    use_thinking: bool,
+    use_s1_model: bool,
+    rollover_due: bool,
+    env_prefix: str,
+    pending_user_msg: dict[str, Any] | None,
+    pending_image: Image.Image | None,
+    content: str,
+    reasoning: str,
+    tool_accum: dict[int, dict[str, Any]],
+    telemetry: dict[str, Any],
+    dict_tool_args: bool = False,
+) -> ActionResult:
+    cfg = sess.config
+    if use_thinking and reasoning:
+        sess.s2_plan_tail = extract_plan_tail(reasoning)
+    sess.last_prompt_tokens = int(telemetry.get("prompt_tokens", 0))
+
+    if compact:
+        parsed_compact = parse_compact_action(content, cfg.width, cfg.height, frame_id)
+        if not cfg.stateless_single_frame:
+            if parsed_compact is not None:
+                if rollover_due:
+                    sess.messages = [{"role": "system", "content": sess.sys_prompt}]
+                    sess.images = []
+                    sess.rollover_count += 1
+                sess.messages.append(
+                    pending_user_msg
+                    if pending_user_msg is not None
+                    else {"role": "user", "content": f"{env_prefix}[S1 observation]"}
+                )
+                if pending_image is not None:
+                    sess.images.append(pending_image)
+                assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
+                if reasoning:
+                    assistant_msg["reasoning_content"] = reasoning
+                sess.messages.append(assistant_msg)
+                sess.recent_actions.append(format_action_summary(parsed_compact))
+                sess.recent_actions = sess.recent_actions[-6:]
+                sess.step_count += 1
+            else:
+                sess.pending_error = (
+                    "Previous response ended without a valid compact action. "
+                    "Keep reasoning brief and output one compact action."
+                )
+        else:
+            sess.step_count += 1
+        base = parsed_compact or ActionResult(
+            frame_id=frame_id,
+            action="wait",
+            raw_error=f"unparsed_compact:{content[:120]}",
+        )
+        return replace(base, raw_output=content, **telemetry)
+
+    parsed_calls: list[tuple[str, dict[str, Any]]] = []
+    raw_error = ""
+    raw_tool_str = ""
+
+    if tool_accum:
+        raw_parts: list[str] = []
+        for idx in sorted(tool_accum):
+            entry = tool_accum[idx]
+            arg_str = "".join(entry["args"])
+            raw_parts.append(arg_str)
+            try:
+                candidate = json.loads(arg_str)
+                if isinstance(candidate, dict) and "action" in candidate:
+                    parsed_calls.append((entry["id"], candidate))
+            except json.JSONDecodeError as exc:
+                if not raw_error:
+                    raw_error = f"invalid_tool_json:{exc}"
+        raw_tool_str = " | ".join(raw_parts)
+    if not parsed_calls:
+        if use_xml_jump:
+            xml_source = f"{XML_TOOL_PREFILL}{content}"
+            if "</function>" not in xml_source:
+                xml_source += "\n</function>\n</tool_call>"
+        else:
+            xml_source = content
+        for idx, call_args in enumerate(parse_all_xml_tool_calls(xml_source)):
+            parsed_calls.append((f"call_{sess.step_count}_{idx}", call_args))
+    parsed_calls = parsed_calls[:4]
+    if not parsed_calls and not raw_error:
+        raw_error = f"missing_tool_call:{content[:120]}"
+
+    if parsed_calls:
+        action_objs = [parse_action_args(c_args, cfg.width, cfg.height, frame_id) for _, c_args in parsed_calls]
+        base = action_objs[0]
+        if len(action_objs) > 1 and not base.done:
+            extras: list[dict[str, Any]] = []
+            for extra_act in action_objs[1:]:
+                if extra_act.done:
+                    break
+                extras.append(extra_act.to_dict())
+            if extras:
+                base = replace(base, extra_actions=extras)
+    else:
+        base = ActionResult(frame_id=frame_id, action="wait", raw_error=raw_error)
+
+    if not cfg.stateless_single_frame:
+        if parsed_calls:
+            if rollover_due:
+                sess.messages = [{"role": "system", "content": sess.sys_prompt}]
+                sess.images = []
+                sess.rollover_count += 1
+            sess.messages.append(
+                pending_user_msg
+                if pending_user_msg is not None
+                else {"role": "user", "content": f"{env_prefix}[S1 observation]"}
+            )
+            if pending_image is not None:
+                sess.images.append(pending_image)
+            assistant_msg = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": cid,
+                        "type": "function",
+                        "function": {
+                            "name": "computer_use",
+                            "arguments": (c_args if dict_tool_args else json.dumps(c_args, separators=(",", ":"))),
+                        },
+                    }
+                    for cid, c_args in parsed_calls
+                ],
+            }
+            if reasoning:
+                assistant_msg["reasoning_content"] = reasoning
+            sess.messages.append(assistant_msg)
+            sig = action_signature(base)
+            if len(parsed_calls) == 1 and sig == sess.last_action_sig and base.action != "scroll":
+                sess.repeat_streak += 1
+            else:
+                sess.last_action_sig = sig
+                sess.repeat_streak = 1
+            chain_summary = " + ".join(
+                format_action_summary(parse_action_args(c_args, cfg.width, cfg.height, frame_id))
+                for _, c_args in parsed_calls
+            )
+            sess.last_action_summary = chain_summary
+            sess.recent_actions.append(chain_summary)
+            sess.recent_actions = sess.recent_actions[-6:]
+            for idx, (cid, c_args) in enumerate(parsed_calls):
+                tool_feedback = (
+                    f"Repeated {sess.last_action_summary} ({sess.repeat_streak}x); verify screen changed before repeating."
+                    if (idx == 0 and sess.repeat_streak >= 2)
+                    else f"Dispatched {c_args.get('action')}."
+                )
+                sess.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": cid,
+                        "name": "computer_use",
+                        "content": tool_feedback,
+                    }
+                )
+        else:
+            sess.pending_error = (
+                f"Previous response failed ({raw_error or 'missing tool call'}). "
+                "Keep reasoning brief and emit one valid computer_use tool call."
+            )
+
+    if parsed_calls or cfg.stateless_single_frame:
+        sess.step_count += 1
+    return replace(base, raw_output=raw_tool_str or content, **telemetry)
 
 
 def token_entropy_stats(logprob_items: list[dict[str, Any]]) -> tuple[float, float]:
@@ -517,24 +761,21 @@ class VLLMBackend:
         compact = cfg.action_format == "compact"
         revisits, step_changed, obs_grid = sess.state_tracker.peek(canvas_rgb)
 
-        escalation_reason = ""
-        if sess.pending_error and not cfg.stateless_single_frame:
-            escalation_reason = "parse_recovery"
-        elif sess.repeat_streak >= 2 and not cfg.stateless_single_frame:
-            escalation_reason = f"action_repeat:{sess.repeat_streak}"
-        elif revisits >= 2 and not cfg.stateless_single_frame:
-            escalation_reason = f"state_revisit:{revisits}"
-        elif sess.last_entropy >= self.s1_entropy_threshold and not cfg.stateless_single_frame:
-            escalation_reason = f"high_entropy:{sess.last_entropy:.2f}"
-        elif force_thinking or (
-            self._dual_model
-            and not cfg.stateless_single_frame
-            and sess.step_count > 0
-            and step_changed >= 0.45
-        ):
-            escalation_reason = "transition"
-        elif sess.step_count == 0 and not cfg.stateless_single_frame and (cfg.os_hint == "macos" or self._dual_model):
-            escalation_reason = "initial_plan"
+        rollover_due = (
+            not cfg.stateless_single_frame
+            and not self._dual_model
+            and cfg.rollover_token_limit > 0
+            and sess.last_prompt_tokens >= cfg.rollover_token_limit
+        )
+        escalation_reason = select_escalation_reason(
+            sess=sess,
+            revisits=revisits,
+            step_changed=step_changed,
+            force_thinking=force_thinking,
+            entropy_threshold=self.s1_entropy_threshold,
+            dual_model=self._dual_model,
+            rollover_due=rollover_due,
+        )
 
         use_thinking = cfg.thinking or bool(escalation_reason)
         use_s1_model = self._dual_model and (not use_thinking)
@@ -576,31 +817,8 @@ class VLLMBackend:
                 },
             ]
         else:
-            fold_old_screenshots(sess.messages, cfg.fold_threshold, cfg.fold_chunk)
-            if sess.step_count == 0:
-                prompt_text = f"{env_prefix}Task: {cfg.instruction}"
-            elif sess.repeat_streak >= 2:
-                alt_hint = (
-                    " (for example open_app to switch/launch apps, or a different control)"
-                    if cfg.os_hint == "macos"
-                    else " (click a different control, scroll, or use a keyboard shortcut)"
-                )
-                prompt_text = (
-                    f"{env_prefix}Action loop detected: you already ran {sess.last_action_summary} "
-                    f"{sess.repeat_streak} times in a row without advancing the task. "
-                    f"Do NOT repeat that action; pick a different strategy{alt_hint}."
-                )
-            elif revisits >= 2:
-                prompt_text = (
-                    f"{env_prefix}Screen appears unchanged after {sess.last_action_summary or 'the last action'} "
-                    f"({revisits} prior matches). Verify whether the screen already reflects your action "
-                    "(such as a moved cursor or loading tab) before changing strategy."
-                )
-            else:
-                base_next = "Next action." if compact else "Current screen. Emit the next computer_use call."
-                prompt_text = f"{env_prefix}{base_next}"
-            if sess.pending_error:
-                prompt_text = f"{sess.pending_error}\n{prompt_text}"
+            rollover_summary = build_rollover_summary(sess) if rollover_due else ""
+            prompt_text = build_stateful_prompt_text(sess, env_prefix, revisits, compact, rollover_summary)
             pending_user_msg = {
                 "role": "user",
                 "content": [
@@ -608,7 +826,8 @@ class VLLMBackend:
                     {"type": "text", "text": prompt_text},
                 ],
             }
-            request_messages = [*sess.messages, pending_user_msg]
+            base_history = [{"role": "system", "content": sess.sys_prompt}] if rollover_due else sess.messages
+            request_messages = [*base_history, pending_user_msg]
 
         model_lc = active_model.lower()
         is_qwen = "qwen" in model_lc
@@ -718,8 +937,6 @@ class VLLMBackend:
 
         content = "".join(content_parts).strip()
         reasoning = "".join(reasoning_parts).strip()
-        if use_thinking and reasoning:
-            sess.s2_plan_tail = extract_plan_tail(reasoning)
         telemetry: dict[str, Any] = {
             "server_ms": server_ms,
             "ttft_ms": ttft_ms,
@@ -736,143 +953,23 @@ class VLLMBackend:
             "reasoning": reasoning,
             "model_used": active_model,
         }
-
-        if compact:
-            parsed_compact = parse_compact_action(content, cfg.width, cfg.height, frame_id)
-            if not cfg.stateless_single_frame:
-                if parsed_compact is not None:
-                    sess.messages.append(
-                        pending_user_msg
-                        if pending_user_msg is not None
-                        else {"role": "user", "content": f"{env_prefix}[S1 observation]"}
-                    )
-                    assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
-                    if reasoning:
-                        assistant_msg["reasoning_content"] = reasoning
-                    sess.messages.append(assistant_msg)
-                    sess.recent_actions.append(format_action_summary(parsed_compact))
-                    sess.recent_actions = sess.recent_actions[-3:]
-                    sess.step_count += 1
-                else:
-                    sess.pending_error = (
-                        "Previous response ended without a valid compact action. "
-                        "Keep reasoning brief and output one compact action."
-                    )
-            else:
-                sess.step_count += 1
-            base = parsed_compact or ActionResult(
-                frame_id=frame_id,
-                action="wait",
-                raw_error=f"unparsed_compact:{content[:120]}",
-            )
-            return replace(base, raw_output=content, **telemetry)
-
-        parsed_calls: list[tuple[str, dict[str, Any]]] = []
-        raw_error = ""
-        raw_tool_str = ""
-
-        if tool_accum:
-            raw_parts: list[str] = []
-            for idx in sorted(tool_accum):
-                entry = tool_accum[idx]
-                arg_str = "".join(entry["args"])
-                raw_parts.append(arg_str)
-                try:
-                    candidate = json.loads(arg_str)
-                    if isinstance(candidate, dict) and "action" in candidate:
-                        parsed_calls.append((entry["id"], candidate))
-                except json.JSONDecodeError as exc:
-                    if not raw_error:
-                        raw_error = f"invalid_tool_json:{exc}"
-            raw_tool_str = " | ".join(raw_parts)
-        if not parsed_calls:
-            if use_xml_jump:
-                xml_source = f"{XML_TOOL_PREFILL}{content}"
-                if "</function>" not in xml_source:
-                    xml_source += "\n</function>\n</tool_call>"
-            else:
-                xml_source = content
-            for idx, call_args in enumerate(parse_all_xml_tool_calls(xml_source)):
-                parsed_calls.append((f"call_{sess.step_count}_{idx}", call_args))
-        parsed_calls = parsed_calls[:4]
-        if not parsed_calls and not raw_error:
-            raw_error = f"missing_tool_call:{content[:120]}"
-
-        if parsed_calls:
-            action_objs = [parse_action_args(c_args, cfg.width, cfg.height, frame_id) for _, c_args in parsed_calls]
-            base = action_objs[0]
-            if len(action_objs) > 1 and not base.done:
-                extras: list[dict[str, Any]] = []
-                for extra_act in action_objs[1:]:
-                    if extra_act.done:
-                        break
-                    extras.append(extra_act.to_dict())
-                if extras:
-                    base = replace(base, extra_actions=extras)
-        else:
-            base = ActionResult(frame_id=frame_id, action="wait", raw_error=raw_error)
-
-        if not cfg.stateless_single_frame:
-            if parsed_calls:
-                sess.messages.append(
-                    pending_user_msg
-                    if pending_user_msg is not None
-                    else {"role": "user", "content": f"{env_prefix}[S1 observation]"}
-                )
-                assistant_msg = {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": cid,
-                            "type": "function",
-                            "function": {
-                                "name": "computer_use",
-                                "arguments": json.dumps(c_args, separators=(",", ":")),
-                            },
-                        }
-                        for cid, c_args in parsed_calls
-                    ],
-                }
-                if reasoning:
-                    assistant_msg["reasoning_content"] = reasoning
-                sess.messages.append(assistant_msg)
-                sig = action_signature(base)
-                if len(parsed_calls) == 1 and sig == sess.last_action_sig and base.action != "scroll":
-                    sess.repeat_streak += 1
-                else:
-                    sess.last_action_sig = sig
-                    sess.repeat_streak = 1
-                chain_summary = " + ".join(
-                    format_action_summary(parse_action_args(c_args, cfg.width, cfg.height, frame_id))
-                    for _, c_args in parsed_calls
-                )
-                sess.last_action_summary = chain_summary
-                sess.recent_actions.append(chain_summary)
-                sess.recent_actions = sess.recent_actions[-3:]
-                for idx, (cid, c_args) in enumerate(parsed_calls):
-                    tool_feedback = (
-                        f"Repeated {sess.last_action_summary} ({sess.repeat_streak}x); verify screen changed before repeating."
-                        if (idx == 0 and sess.repeat_streak >= 2)
-                        else f"Dispatched {c_args.get('action')}."
-                    )
-                    sess.messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": cid,
-                            "name": "computer_use",
-                            "content": tool_feedback,
-                        }
-                    )
-            else:
-                sess.pending_error = (
-                    f"Previous response failed ({raw_error or 'missing tool call'}). "
-                    "Keep reasoning brief and emit one valid computer_use tool call."
-                )
-
-        if parsed_calls or cfg.stateless_single_frame:
-            sess.step_count += 1
-        return replace(base, raw_output=raw_tool_str or content, **telemetry)
+        return commit_and_build_action(
+            sess=sess,
+            frame_id=frame_id,
+            compact=compact,
+            use_xml_jump=use_xml_jump,
+            use_thinking=use_thinking,
+            use_s1_model=use_s1_model,
+            rollover_due=rollover_due,
+            env_prefix=env_prefix,
+            pending_user_msg=pending_user_msg,
+            pending_image=None,
+            content=content,
+            reasoning=reasoning,
+            tool_accum=tool_accum,
+            telemetry=telemetry,
+            dict_tool_args=False,
+        )
 
 
 class MockTargetBackend:

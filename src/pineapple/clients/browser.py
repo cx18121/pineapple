@@ -824,8 +824,7 @@ async def run_stream_benchmark(
                         "thinking": args.thinking,
                         "stateless_single_frame": args.stateless or args.task == "moving_target",
                         "action_format": args.action_format,
-                        "fold_threshold": 16,
-                        "fold_chunk": 10,
+                        "rollover_token_limit": 48_000,
                     },
                 )
             )

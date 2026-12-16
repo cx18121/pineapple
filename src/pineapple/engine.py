@@ -1,0 +1,390 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, fields
+import inspect
+import time
+from typing import Any
+import uuid
+
+import numpy as np
+from PIL import Image
+
+from pineapple.backend import (
+    COMPACT_ACTION_REGEX,
+    XML_TOOL_PREFILL,
+    ActionResult,
+    SessionConfig,
+    _VLLMSession,
+    build_computer_use_tool,
+    build_rollover_summary,
+    build_stateful_prompt_text,
+    build_system_prompt,
+    commit_and_build_action,
+    select_escalation_reason,
+    split_think_and_content,
+    token_entropy_stats,
+)
+
+
+DEFAULT_DFLASH_MODEL = "incoai/Qwen3.8-27B-DFlash2"
+
+
+@dataclass(frozen=True)
+class EngineConfig:
+    model: str = "nvidia/Qwen3.8-27B-NVFP4"
+    max_model_len: int = 65536
+    kv_cache_dtype: str = "fp8"
+    gpu_memory_utilization: float = 0.90
+    max_num_seqs: int = 16
+    spec_mode: str = "dflash2"
+    dflash_model: str = DEFAULT_DFLASH_MODEL
+    prefix_match_unit: int | None = None
+    enable_mamba_shared_prefix_checkpoint: bool = False
+    reasoning_effort: str = "low"
+    s1_entropy_threshold: float = 0.85
+
+
+def build_speculative_config(spec_mode: str, dflash_model: str) -> dict[str, Any] | None:
+    mode = spec_mode.strip().lower()
+    if mode == "dflash2":
+        return {"method": "dflash", "model": dflash_model, "num_speculative_tokens": 7}
+    if mode == "mtp":
+        return {"method": "mtp", "num_speculative_tokens": 5}
+    if mode in ("none", "off", ""):
+        return None
+    raise ValueError(f"Unknown spec_mode: {spec_mode!r}")
+
+
+def _extract_vllm_logprobs(vllm_logprobs: Any) -> list[dict[str, Any]]:
+    if not vllm_logprobs:
+        return []
+    items: list[dict[str, Any]] = []
+    for pos_map in vllm_logprobs:
+        if not isinstance(pos_map, dict) or not pos_map:
+            continue
+        entries = list(pos_map.values())
+        top_entries = sorted(entries, key=lambda e: float(getattr(e, "logprob", -1e9)), reverse=True)
+        chosen = top_entries[0]
+        tok_str = str(getattr(chosen, "decoded_token", "") or "")
+        items.append(
+            {
+                "token": tok_str,
+                "top_logprobs": [{"logprob": float(getattr(e, "logprob", -1e9))} for e in top_entries],
+            }
+        )
+    return items
+
+
+@dataclass
+class _StubSamplingParams:
+    max_tokens: int
+    temperature: float
+    presence_penalty: float = 0.0
+    logprobs: int | None = None
+    stop: list[str] | None = None
+    structured_regex: str | None = None
+
+
+class InProcVLLMBackend:
+    """Embedded vLLM V1 AsyncLLM backend with zero-copy RGB ingestion and lock-free concurrency."""
+
+    def __init__(
+        self,
+        config: EngineConfig | None = None,
+        engine: Any = None,
+        tokenizer: Any = None,
+    ) -> None:
+        self.config = config or EngineConfig()
+        self.model = self.config.model
+        self.reasoning_effort = self.config.reasoning_effort
+        self.s1_entropy_threshold = self.config.s1_entropy_threshold
+        self._sessions: dict[str, _VLLMSession] = {}
+        self._engine = engine
+        self._tokenizer = tokenizer
+        self._sampling_cls: Any = None
+        self._structured_cls: Any = None
+        if self._engine is None:
+            self._init_vllm_engine()
+
+    def _init_vllm_engine(self) -> None:
+        from vllm.engine.arg_utils import AsyncEngineArgs
+        from vllm.sampling_params import SamplingParams
+        from vllm.v1.engine.async_llm import AsyncLLM
+
+        try:
+            from vllm.sampling_params import StructuredOutputsParams
+        except ImportError:
+            StructuredOutputsParams = None
+
+        self._sampling_cls = SamplingParams
+        self._structured_cls = StructuredOutputsParams
+
+        supported = {f.name for f in fields(AsyncEngineArgs)}
+        kwargs: dict[str, Any] = {
+            "model": self.config.model,
+            "max_model_len": self.config.max_model_len,
+            "kv_cache_dtype": self.config.kv_cache_dtype,
+            "gpu_memory_utilization": self.config.gpu_memory_utilization,
+            "max_num_seqs": self.config.max_num_seqs,
+            "enable_prefix_caching": True,
+        }
+        spec_cfg = build_speculative_config(self.config.spec_mode, self.config.dflash_model)
+        if spec_cfg is not None:
+            kwargs["speculative_config"] = spec_cfg
+        if self.config.prefix_match_unit is not None and "prefix_match_unit" in supported:
+            kwargs["prefix_match_unit"] = self.config.prefix_match_unit
+        if self.config.enable_mamba_shared_prefix_checkpoint and "enable_mamba_shared_prefix_checkpoint" in supported:
+            kwargs["enable_mamba_shared_prefix_checkpoint"] = True
+
+        engine_args = AsyncEngineArgs(**kwargs)
+        self._engine = AsyncLLM.from_engine_args(engine_args)
+        if self._tokenizer is None:
+            self._tokenizer = self._resolve_tokenizer()
+
+    def _resolve_tokenizer(self) -> Any:
+        if hasattr(self._engine, "get_tokenizer"):
+            tok = self._engine.get_tokenizer()
+            if not inspect.isawaitable(tok):
+                return tok
+        if hasattr(self._engine, "tokenizer") and self._engine.tokenizer is not None:
+            return self._engine.tokenizer
+        from transformers import AutoTokenizer
+
+        return AutoTokenizer.from_pretrained(self.config.model)
+
+    def _ensure_tokenizer(self) -> Any:
+        if self._tokenizer is None:
+            self._tokenizer = self._resolve_tokenizer()
+        return self._tokenizer
+
+    def _make_sampling_params(
+        self,
+        max_tokens: int,
+        temperature: float,
+        presence_penalty: float,
+        want_logprobs: bool,
+        stop: list[str] | None,
+        regex: str | None,
+    ) -> Any:
+        if self._sampling_cls is None:
+            return _StubSamplingParams(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                presence_penalty=presence_penalty,
+                logprobs=(5 if want_logprobs else None),
+                stop=stop,
+                structured_regex=regex,
+            )
+        kwargs: dict[str, Any] = {
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "presence_penalty": presence_penalty,
+        }
+        if want_logprobs:
+            kwargs["logprobs"] = 5
+        if stop:
+            kwargs["stop"] = stop
+        if regex and self._structured_cls is not None:
+            kwargs["structured_outputs"] = self._structured_cls(regex=regex)
+        return self._sampling_cls(**kwargs)
+
+    def open_session(self, session_id: str, config: SessionConfig) -> None:
+        sys_prompt = build_system_prompt(config.action_format, config.os_hint)
+        self._sessions[session_id] = _VLLMSession(
+            config=config,
+            sys_prompt=sys_prompt,
+            messages=[{"role": "system", "content": sys_prompt}],
+        )
+
+    def close_session(self, session_id: str) -> None:
+        self._sessions.pop(session_id, None)
+
+    async def close(self) -> None:
+        if self._engine is not None and hasattr(self._engine, "shutdown"):
+            res = self._engine.shutdown()
+            if inspect.isawaitable(res):
+                await res
+
+    def _render_prompt(
+        self,
+        payload_messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        compact: bool,
+        use_thinking: bool,
+        use_xml_jump: bool,
+    ) -> str:
+        tok = self._ensure_tokenizer()
+        is_qwen = "qwen" in self.model.lower()
+        tpl_kwargs: dict[str, Any] = {
+            "tokenize": False,
+            "add_generation_prompt": (not use_xml_jump),
+            "continue_final_message": use_xml_jump,
+        }
+        if tools:
+            tpl_kwargs["tools"] = tools
+        if is_qwen:
+            tpl_kwargs["enable_thinking"] = (use_thinking if compact else True)
+            tpl_kwargs["preserve_thinking"] = True
+            if not compact and self.reasoning_effort:
+                tpl_kwargs["reasoning_effort"] = self.reasoning_effort
+        return str(tok.apply_chat_template(payload_messages, **tpl_kwargs))
+
+    async def step(
+        self,
+        session_id: str,
+        canvas_rgb: np.ndarray,
+        frame_id: int,
+        force_thinking: bool = False,
+        env_state: str = "",
+    ) -> ActionResult:
+        t_start = time.perf_counter()
+        sess = self._sessions[session_id]
+        cfg = sess.config
+        compact = cfg.action_format == "compact"
+        revisits, step_changed, obs_grid = sess.state_tracker.peek(canvas_rgb)
+
+        rollover_due = (
+            not cfg.stateless_single_frame
+            and cfg.rollover_token_limit > 0
+            and sess.last_prompt_tokens >= cfg.rollover_token_limit
+        )
+        escalation_reason = select_escalation_reason(
+            sess=sess,
+            revisits=revisits,
+            step_changed=step_changed,
+            force_thinking=force_thinking,
+            entropy_threshold=self.s1_entropy_threshold,
+            dual_model=False,
+            rollover_due=rollover_due,
+        )
+        use_thinking = cfg.thinking or bool(escalation_reason)
+        is_qwen = "qwen" in self.model.lower()
+        use_xml_jump = is_qwen and (not compact) and (not use_thinking)
+
+        pil_img = Image.fromarray(canvas_rgb)
+        env_prefix = f"[{env_state.strip()}]\n" if env_state.strip() else ""
+        pending_user_msg: dict[str, Any] | None = None
+
+        if cfg.stateless_single_frame:
+            user_suffix = "Emit one compact action." if compact else "Emit one computer_use call."
+            prompt_text = f"{env_prefix}Task: {cfg.instruction}\n{user_suffix}"
+            request_messages: list[dict[str, Any]] = [
+                {"role": "system", "content": sess.sys_prompt},
+                {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]},
+            ]
+            request_images = [pil_img]
+        else:
+            rollover_summary = build_rollover_summary(sess) if rollover_due else ""
+            prompt_text = build_stateful_prompt_text(sess, env_prefix, revisits, compact, rollover_summary)
+            pending_user_msg = {
+                "role": "user",
+                "content": [{"type": "image"}, {"type": "text", "text": prompt_text}],
+            }
+            base_history = [{"role": "system", "content": sess.sys_prompt}] if rollover_due else sess.messages
+            base_images = [] if rollover_due else sess.images
+            request_messages = [*base_history, pending_user_msg]
+            request_images = [*base_images, pil_img]
+
+        payload_messages = (
+            [*request_messages, {"role": "assistant", "content": XML_TOOL_PREFILL}]
+            if use_xml_jump
+            else request_messages
+        )
+        tools = None if compact else [build_computer_use_tool(cfg.os_hint)]
+        prompt_str = self._render_prompt(payload_messages, tools, compact, use_thinking, use_xml_jump)
+
+        stuck_level = max(revisits, sess.repeat_streak)
+        max_tokens = cfg.max_tokens_think if use_thinking else (32 if compact else cfg.max_tokens_act)
+        stop = ["</function>"] if (use_xml_jump and cfg.stateless_single_frame) else None
+        regex = COMPACT_ACTION_REGEX if (compact and not use_thinking) else None
+        sampling_params = self._make_sampling_params(
+            max_tokens=max_tokens,
+            temperature=(0.4 if stuck_level >= 2 else 0.0),
+            presence_penalty=(0.4 if stuck_level >= 2 else 0.0),
+            want_logprobs=(not cfg.stateless_single_frame),
+            stop=stop,
+            regex=regex,
+        )
+
+        prompt_input: dict[str, Any] = {
+            "prompt": prompt_str,
+            "multi_modal_data": {"image": request_images},
+        }
+        req_id = f"{session_id}_{frame_id}_{uuid.uuid4().hex[:8]}"
+        req_t0 = time.perf_counter()
+        first_tok_at: float | None = None
+        final_out: Any = None
+
+        try:
+            async for out in self._engine.generate(prompt_input, sampling_params, request_id=req_id):
+                final_out = out
+                outs = getattr(out, "outputs", None)
+                if outs and (getattr(outs[0], "text", "") or getattr(outs[0], "token_ids", None)):
+                    if first_tok_at is None:
+                        first_tok_at = time.perf_counter()
+        except asyncio.CancelledError:
+            if hasattr(self._engine, "abort"):
+                ab = self._engine.abort(req_id)
+                if inspect.isawaitable(ab):
+                    await ab
+            raise
+
+        t_end = time.perf_counter()
+        sess.state_tracker.commit(obs_grid, step_changed)
+        if not cfg.stateless_single_frame:
+            sess.pending_error = ""
+
+        ttft_ms = ((first_tok_at - req_t0) * 1000.0) if first_tok_at is not None else ((t_end - req_t0) * 1000.0)
+        decode_ms = max(0.0, (t_end - req_t0) * 1000.0 - ttft_ms)
+        server_ms = (t_end - t_start) * 1000.0
+
+        prompt_tokens = len(getattr(final_out, "prompt_token_ids", None) or [])
+        cached_tokens = int(getattr(final_out, "num_cached_tokens", 0) or 0)
+        comp = final_out.outputs[0] if (final_out is not None and getattr(final_out, "outputs", None)) else None
+        raw_text = str(getattr(comp, "text", "") or "")
+        completion_tokens = len(getattr(comp, "token_ids", None) or [])
+        logprob_items = _extract_vllm_logprobs(getattr(comp, "logprobs", None))
+        action_entropy, min_top1_prob = token_entropy_stats(logprob_items)
+        sess.last_entropy = 0.0 if use_thinking else action_entropy
+
+        if use_xml_jump:
+            reasoning, content = "", raw_text.strip()
+        elif use_thinking:
+            reasoning, content = split_think_and_content(raw_text)
+        else:
+            reasoning, content = split_think_and_content(raw_text)
+
+        telemetry: dict[str, Any] = {
+            "server_ms": server_ms,
+            "ttft_ms": ttft_ms,
+            "decode_ms": decode_ms,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "cached_tokens": cached_tokens,
+            "thinking_used": use_thinking,
+            "escalation_reason": escalation_reason,
+            "revisit_count": revisits,
+            "action_entropy": action_entropy,
+            "min_top1_prob": min_top1_prob,
+            "prompt_text": prompt_text,
+            "reasoning": reasoning,
+            "model_used": self.model,
+        }
+        return commit_and_build_action(
+            sess=sess,
+            frame_id=frame_id,
+            compact=compact,
+            use_xml_jump=use_xml_jump,
+            use_thinking=use_thinking,
+            use_s1_model=False,
+            rollover_due=rollover_due,
+            env_prefix=env_prefix,
+            pending_user_msg=pending_user_msg,
+            pending_image=(None if cfg.stateless_single_frame else pil_img),
+            content=content,
+            reasoning=reasoning,
+            tool_accum={},
+            telemetry=telemetry,
+            dict_tool_args=True,
+        )
