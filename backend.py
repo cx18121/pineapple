@@ -93,9 +93,9 @@ def build_system_prompt(action_format: str, os_hint: str) -> str:
     core = (
         f"Environment: live {env_label}. Coordinates use a 0..1000 normalized grid (x=0 left, x=1000 right, y=0 top, y=1000 bottom).\n"
         "Operating principles:\n"
-        "1. Ground every action in what is visibly present on the current screen. Never guess coordinates for unseen elements; if the target app, window, or page is not visible, switch to or launch it first using visible OS controls or native keyboard shortcuts.\n"
+        "1. Ground both actions and any content you write strictly in what is visibly loaded on screen. Never guess coordinates for unseen elements or fill in unverified information from memory; if a target app is not visible, switch to or launch it first, and if content is still loading, wait until real data appears.\n"
         "2. Verify visual progress after every step. If a prior action had no visible effect or misfired, never repeat it unchanged; diagnose what happened from the current screen and switch strategy.\n"
-        "3. Aim clicks at the geometric center of the target control, favor direct actions over extra clicks, and terminate immediately once the goal is visibly complete."
+        "3. Prefer direct native shortcuts over hunting through menus, aim clicks at the geometric center of controls, and terminate only once the full goal is visibly complete on screen."
     )
     if action_format == "compact":
         return (

@@ -489,7 +489,7 @@ def main() -> None:
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--max-steps", type=int, default=40)
     parser.add_argument("--wait-change-ms", type=int, default=350)
-    parser.add_argument("--settle-ms", type=int, default=180)
+    parser.add_argument("--settle-ms", type=int, default=700)
     args = parser.parse_args()
 
     try:

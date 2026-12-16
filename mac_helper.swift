@@ -348,8 +348,8 @@ func postKeyCombo(_ combo: String) {
 
 func currentEnvState() -> String {
     var active = "Unknown"
-    var seen = Set<String>()
-    var apps: [String] = []
+    var seenVis = Set<String>()
+    var visApps: [String] = []
     if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
         for win in list {
             let layer = (win[kCGWindowLayer as String] as? Int) ?? -1
@@ -358,14 +358,28 @@ func currentEnvState() -> String {
             if active == "Unknown" {
                 active = owner
             }
-            if !seen.contains(owner) {
-                seen.insert(owner)
-                apps.append(owner)
+            if !seenVis.contains(owner) {
+                seenVis.insert(owner)
+                visApps.append(owner)
             }
-            if apps.count >= 6 { break }
+            if visApps.count >= 5 { break }
         }
     }
-    return "Active app: \(active) | Visible windows: \(apps.joined(separator: ", "))"
+    var seenAll = Set<String>()
+    var allApps: [String] = []
+    if let listAll = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+        for win in listAll {
+            let layer = (win[kCGWindowLayer as String] as? Int) ?? -1
+            guard layer == 0, let owner = win[kCGWindowOwnerName as String] as? String, !owner.isEmpty else { continue }
+            if owner == "Window Server" || owner == "Dock" || owner == "Control Center" || owner == "Finder" { continue }
+            if !seenAll.contains(owner) {
+                seenAll.insert(owner)
+                allApps.append(owner)
+            }
+            if allApps.count >= 8 { break }
+        }
+    }
+    return "Active app: \(active) | Visible: \(visApps.joined(separator: ", ")) | Open: \(allApps.joined(separator: ", "))"
 }
 
 func jsonEscape(_ s: String) -> String {
