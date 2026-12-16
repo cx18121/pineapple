@@ -37,6 +37,7 @@ class EngineConfig:
     kv_cache_dtype: str = "fp8"
     gpu_memory_utilization: float = 0.90
     max_num_seqs: int = 16
+    max_num_batched_tokens: int = 8192
     spec_mode: str = "dflash2"
     dflash_model: str = DEFAULT_DFLASH_MODEL
     prefix_match_unit: int | None = None
@@ -127,6 +128,7 @@ class InProcVLLMBackend:
             "kv_cache_dtype": self.config.kv_cache_dtype,
             "gpu_memory_utilization": self.config.gpu_memory_utilization,
             "max_num_seqs": self.config.max_num_seqs,
+            "max_num_batched_tokens": self.config.max_num_batched_tokens,
             "enable_prefix_caching": True,
         }
         spec_cfg = build_speculative_config(self.config.spec_mode, self.config.dflash_model)
