@@ -338,6 +338,20 @@ def format_action_summary(res: ActionResult) -> str:
     return res.action
 
 
+def action_signature(res: ActionResult) -> tuple[Any, ...]:
+    if res.action in ("left_click", "double_click", "right_click", "hover"):
+        return (res.action, res.norm_x // 12, res.norm_y // 12)
+    if res.action == "drag":
+        return (res.action, res.norm_x // 12, res.norm_y // 12, res.norm_end_x // 12, res.norm_end_y // 12)
+    if res.action in ("type", "type_at"):
+        return (res.action, res.norm_x // 12, res.norm_y // 12, res.text)
+    if res.action == "key":
+        return (res.action, res.key.lower())
+    if res.action == "scroll":
+        return (res.action, 1 if res.scroll_dy >= 0 else -1)
+    return (res.action,)
+
+
 @dataclass
 class _VLLMSession:
     config: SessionConfig
@@ -349,6 +363,9 @@ class _VLLMSession:
     pending_error: str = ""
     recent_actions: list[str] = field(default_factory=list)
     s2_plan_tail: str = ""
+    last_action_sig: tuple[Any, ...] | None = None
+    last_action_summary: str = ""
+    repeat_streak: int = 0
 
 
 def token_entropy_stats(logprob_items: list[dict[str, Any]]) -> tuple[float, float]:
@@ -448,6 +465,8 @@ class VLLMBackend:
         escalation_reason = ""
         if sess.pending_error and not cfg.stateless_single_frame:
             escalation_reason = "parse_recovery"
+        elif sess.repeat_streak >= 2 and not cfg.stateless_single_frame:
+            escalation_reason = f"action_repeat:{sess.repeat_streak}"
         elif revisits >= 1 and not cfg.stateless_single_frame:
             escalation_reason = f"state_revisit:{revisits}"
         elif sess.last_entropy >= self.s1_entropy_threshold and not cfg.stateless_single_frame:
@@ -505,6 +524,17 @@ class VLLMBackend:
             fold_old_screenshots(sess.messages, cfg.fold_threshold, cfg.fold_chunk)
             if sess.step_count == 0:
                 prompt_text = f"{env_prefix}Task: {cfg.instruction}"
+            elif sess.repeat_streak >= 2:
+                alt_hint = (
+                    " (for example Cmd+Space to switch/launch apps, or a different control)"
+                    if cfg.os_hint == "macos"
+                    else " (click a different control, scroll, or use a keyboard shortcut)"
+                )
+                prompt_text = (
+                    f"{env_prefix}Action loop detected: you already ran {sess.last_action_summary} "
+                    f"{sess.repeat_streak} times in a row without advancing the task. "
+                    f"Do NOT repeat that action; pick a different strategy{alt_hint}."
+                )
             elif revisits >= 1:
                 prompt_text = (
                     f"{env_prefix}Visual state revisited ({revisits} prior matches): recent actions produced no net forward progress. "
@@ -534,11 +564,12 @@ class VLLMBackend:
             if use_xml_jump
             else request_messages
         )
+        stuck_level = max(revisits, sess.repeat_streak)
         payload: dict[str, Any] = {
             "model": active_model,
             "messages": payload_messages,
             "max_tokens": cfg.max_tokens_think if use_thinking else (32 if compact else cfg.max_tokens_act),
-            "temperature": 0.3 if revisits >= 2 else 0.0,
+            "temperature": 0.4 if stuck_level >= 2 else 0.0,
             "logprobs": True,
             "top_logprobs": 5,
             "stream": True,
@@ -548,6 +579,8 @@ class VLLMBackend:
                 "preserve_thinking": True,
             },
         }
+        if stuck_level >= 2:
+            payload["presence_penalty"] = 0.4
         if compact:
             if not use_thinking:
                 payload["structured_outputs"] = {"regex": COMPACT_ACTION_REGEX}
@@ -718,16 +751,28 @@ class VLLMBackend:
                 if reasoning:
                     assistant_msg["reasoning_content"] = reasoning
                 sess.messages.append(assistant_msg)
+                sig = action_signature(base)
+                if sig == sess.last_action_sig and base.action != "scroll":
+                    sess.repeat_streak += 1
+                else:
+                    sess.last_action_sig = sig
+                    sess.repeat_streak = 1
+                sess.last_action_summary = format_action_summary(base)
+                sess.recent_actions.append(sess.last_action_summary)
+                sess.recent_actions = sess.recent_actions[-3:]
+                tool_feedback = (
+                    f"Repeated {sess.last_action_summary} ({sess.repeat_streak}x); verify screen changed before repeating."
+                    if sess.repeat_streak >= 2
+                    else f"Dispatched {parsed_args.get('action')}."
+                )
                 sess.messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tool_call_id,
                         "name": "computer_use",
-                        "content": f"Executed {parsed_args.get('action')}.",
+                        "content": tool_feedback,
                     }
                 )
-                sess.recent_actions.append(format_action_summary(base))
-                sess.recent_actions = sess.recent_actions[-3:]
             else:
                 if appended_user_to_history:
                     sess.messages.pop()

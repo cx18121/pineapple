@@ -335,10 +335,12 @@ class CDPBrowser:
                 if self._main_frame_id is None or fid == self._main_frame_id:
                     self._loading_frame = True
                     self._settled_event.clear()
-            elif method == "Page.loadEventFired":
-                self._loading_frame = False
-                if not self._pending_net:
-                    self._settled_event.set()
+            elif method in ("Page.loadEventFired", "Page.frameStoppedLoading"):
+                fid = str(params.get("frameId", ""))
+                if method == "Page.loadEventFired" or self._main_frame_id is None or fid == self._main_frame_id:
+                    self._loading_frame = False
+                    if not self._pending_net:
+                        self._settled_event.set()
             elif method == "Network.requestWillBeSent":
                 if params.get("type") in TRACKED_RESOURCE_TYPES:
                     req_url = str((params.get("request") or {}).get("url", ""))
@@ -593,7 +595,8 @@ async def run_stream_benchmark(
                     if mt_now and mt_now.get("done"):
                         break
                 else:
-                    await browser.wait_cdp_settled(timeout_s=1.5)
+                    settle_budget = 1.5 if args.task in ("workflow", "error_recovery") else 0.45
+                    await browser.wait_cdp_settled(timeout_s=settle_budget)
                     state_now = await browser.evaluate_json("window.__WORKFLOW_STATE__ || window.__TASK_STATE__")
                     if state_now and state_now.get("spinner_visible"):
                         spinner_turns += 1

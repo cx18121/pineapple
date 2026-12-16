@@ -347,13 +347,25 @@ func postKeyCombo(_ combo: String) {
 }
 
 func currentEnvState() -> String {
-    let ws = NSWorkspace.shared
-    let active = ws.frontmostApplication?.localizedName ?? "Unknown"
-    let apps = ws.runningApplications
-        .filter { $0.activationPolicy == .regular }
-        .compactMap { $0.localizedName }
-    let uniqueApps = Array(NSOrderedSet(array: apps)).compactMap { $0 as? String }.prefix(6)
-    return "Active app: \(active) | Open apps: \(uniqueApps.joined(separator: ", "))"
+    var active = "Unknown"
+    var seen = Set<String>()
+    var apps: [String] = []
+    if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+        for win in list {
+            let layer = (win[kCGWindowLayer as String] as? Int) ?? -1
+            guard layer == 0, let owner = win[kCGWindowOwnerName as String] as? String, !owner.isEmpty else { continue }
+            if owner == "Window Server" || owner == "Dock" || owner == "Control Center" { continue }
+            if active == "Unknown" {
+                active = owner
+            }
+            if !seen.contains(owner) {
+                seen.insert(owner)
+                apps.append(owner)
+            }
+            if apps.count >= 6 { break }
+        }
+    }
+    return "Active app: \(active) | Visible windows: \(apps.joined(separator: ", "))"
 }
 
 func jsonEscape(_ s: String) -> String {
