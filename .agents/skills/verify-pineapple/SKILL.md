@@ -31,7 +31,7 @@ RUN_ID="run-$(date +%s)-$$"
 Start an isolated local server pointing at a live OpenAI-compatible vLLM GPU endpoint:
 
 ```bash
-"$HELPER" start --run-id "$RUN_ID" --backend vllm --vllm-url "http://127.0.0.1:8000" --model "Qwen/Qwen3.5-35B-A3B-FP8"
+"$HELPER" start --run-id "$RUN_ID" --backend vllm --vllm-url "http://127.0.0.1:8000" --model "nvidia/Qwen3.8-27B-NVFP4"
 ```
 
 Or target an already-running remote Pineapple GPU server (`ws://<host>:8765`) without starting a local server by passing `--ws-url "$REMOTE_WS"` to `doctor`, `run-browser`, `run-aim`, or `run-mac-dry` (never call `stop` for a remote server you did not start).

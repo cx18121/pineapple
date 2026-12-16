@@ -18,7 +18,7 @@ Browser reliability suite exercises the four real-world web interaction patterns
 
 Preconditions:
 
-- Live GPU `vllm` Pineapple server reachable via `--ws-url ws://<host>:8765` (default single-model `Qwen/Qwen3.5-35B-A3B-FP8` with `MTP=3`), or local `CDPBrowser` deterministic check when verifying HTML/CDP mechanics offline.
+- Live GPU `vllm` Pineapple server reachable via `--ws-url ws://<host>:8765` (default single-model `nvidia/Qwen3.8-27B-NVFP4` with `MTP=5`), or local `CDPBrowser` deterministic check when verifying HTML/CDP mechanics offline.
 - `control-pineapple doctor --run-id "$RUN_ID" --ws-url ws://<host>:8765` reports `"healthy": true` and a valid `chromium_binary`.
 
 - **Run all four reliability tasks in native `tool` mode.** Execute `control-pineapple run-browser --run-id "$RUN_ID" --ws-url ws://<host>:8765 --task "$T" -- --action-format tool --max-steps 30` for `T` in `multi_tab`, `scroll_hover`, `drag_slider`, `error_recovery`. Every command exits `0`.
@@ -34,4 +34,4 @@ Preconditions:
 
 - `MockTargetBackend` cannot solve these four tasks (none have a `#ef4444` red target button). When no live `vllm` GPU is available, test DOM/CDP mechanics directly via scripted `CDPBrowser` actions and report full VLM completion as `verified-unreachable` due to unmet live `vllm` precondition.
 - In `error_recovery`, the red validation banner shifts `#submit-btn` downward on screen; any scripted test must re-query bounding boxes after the banner renders.
-- Use `--action-format tool` (not `compact`) for stateful multi-step tasks so S2 `<think>` stays in Qwen3.5's native `computer_use` distribution.
+- Use `--action-format tool` (not `compact`) for stateful multi-step tasks so S2 `<think>` stays in Qwen's native `computer_use` distribution.

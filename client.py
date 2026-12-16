@@ -835,7 +835,7 @@ def main() -> None:
     parser.add_argument("--instruction", default="")
     parser.add_argument("--server-url", default="ws://127.0.0.1:8765")
     parser.add_argument("--vllm-url", default="http://127.0.0.1:8000")
-    parser.add_argument("--model", default="Qwen/Qwen3.5-35B-A3B-FP8")
+    parser.add_argument("--model", default="nvidia/Qwen3.8-27B-NVFP4")
     parser.add_argument("--rounds", type=int, default=25)
     parser.add_argument("--max-steps", type=int, default=40)
     parser.add_argument("--width", type=int, default=1280)

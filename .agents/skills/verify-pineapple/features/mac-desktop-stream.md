@@ -5,10 +5,10 @@ macOS live desktop stream captures the host macOS display with Apple's native `S
 ## Sub-features
 
 - `mac-permissions-info` compiles `mac_helper.swift` into `.mac_helper` (linking `AppKit`) and verifies `screen_ok`, `ax_ok`, `hotkey_ok`, `cap_w`/`cap_h`, and Retina `logical_w`/`logical_h`.
-- `mac-env-state` reads `NSWorkspace` frontmost and visible regular apps via `ENV_STATE` in under `1 ms` without `AXUIElement` tree walks and sends `MSG_ENV_STATE` before each frame.
+- `mac-env-state` reads live z-ordered `CGWindowListCopyWindowInfo` + regular-PID apps via `ENV_STATE` in under `1 ms` without `AXUIElement` tree walks and sends `MSG_ENV_STATE` before each frame.
 - `mac-capture-speed` captures hardware-downscaled `1280x832` `32BGRA` frames via `SCStream` (converted to RGB in NumPy) in under `15 ms` p50.
 - `mac-dry-run-safe` streams real frames and writes full trace artifacts while skipping `execute_action()`, animation settle polling, and abort checks.
-- `mac-actions-and-clipboard` supports `left_click`, `double_click`, `right_click`, `hover`, interpolated `drag`, `scroll`, `key`, and `type`/`type_at` with optional `replace` (`Cmd+A` + Backspace) and safe `NSPasteboard` save/restore paste for long (`>40` chars), multiline, or non-ASCII text.
+- `mac-actions-and-clipboard` supports `open_app`, `left_click`, `double_click`, `right_click`, `hover`, interpolated `drag`, `scroll`, `key`, compound `extra_actions`, and `type`/`type_at` with optional `replace` (`Cmd+A` + Backspace), `submit` (`Enter`), and atomic `NSPasteboard` save/restore paste for strings of length `>= 2`.
 - `mac-global-abort` listens passively via a `.listenOnly` `CGEventTap` for **`Cmd+Shift+.`** (`ABORT_STATUS`) to send `MSG_INTERRUPT` and stop live control cleanly (even during keyboard-only steps, with no accidental trackpad bump aborts).
 
 ## How to get to it (user POV)
@@ -35,6 +35,6 @@ Preconditions:
 
 - `--dry-run` still opens `ScreenCaptureKit`, transmits live screenshots and `ENV_STATE` over WebSocket to `server.py`, and writes a real `runs/<ts>_<sid>/` folder. Keep sensitive windows off screen before running `--dry-run` against a remote GPU.
 - Never run live (non-`--dry-run`) `mac_client.py` concurrently with another agent or while actively typing/clicking on the Mac: the display and input devices are a shared singleton. Press **`Cmd+Shift+.`** to abort cleanly at any step.
-- For open-ended macOS desktop tasks with `--think-on-transition`, keep default `--action-format tool`. Using `--action-format compact` with `S2` `<think>` removes Qwen3.5's native `computer_use` tool schema and causes long out-of-distribution thinking loops.
+- For open-ended macOS desktop tasks, keep default `--action-format tool`. Using `--action-format compact` with `S2` `<think>` removes Qwen's native `computer_use` tool schema and causes long out-of-distribution thinking loops.
 - macOS Retina displays may use scaled logical resolutions (such as `1710x1107` on a `2880x1864` panel). Always assert coordinates against `mac_desktop.logical_w` and `logical_h` reported by `INFO`.
 - After editing `mac_helper.swift`, `ensure_mac_helper()` recompiles `.mac_helper` automatically based on mtime; delete `.mac_helper` if testing a clean compile.
