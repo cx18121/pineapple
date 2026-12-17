@@ -104,11 +104,18 @@ def build_system_prompt(action_format: str, os_hint: str, pframe_mode: str = "of
         if os_hint == "macos"
         else ""
     )
-    pframe_rule = (
-        "\nWhen changed region crops R1..RN are shown instead of a full screen, emit coordinate=[r, x, y] in region r's 0..1000 frame (or [x, y] for coordinates on the latest full keyframe)."
-        if pframe_mode == "multiregion"
-        else ""
-    )
+    pframe_rule = ""
+    if pframe_mode == "multiregion":
+        if action_format == "compact":
+            pframe_rule = (
+                "\nWhen changed region crops R1..RN are shown instead of a full screen, "
+                "use rc(r,x,y) for coordinates inside region r's 0..1000 crop, or click(x,y) for coordinates on the latest full keyframe."
+            )
+        else:
+            pframe_rule = (
+                "\nWhen changed region crops R1..RN are shown instead of a full screen, "
+                "emit coordinate=[r, x, y] in region r's 0..1000 frame (or [x, y] for coordinates on the latest full keyframe)."
+            )
     core = (
         f"Environment: live {env_label}. Coordinates use a 0..1000 normalized grid (x=0 left, x=1000 right, y=0 top, y=1000 bottom).\n"
         "Operating principles:\n"
@@ -119,10 +126,11 @@ def build_system_prompt(action_format: str, os_hint: str, pframe_mode: str = "of
     )
     if action_format == "compact":
         os_verbs = ' | app("Name")' if os_hint == "macos" else ' | goto("url") | back()'
+        reg_verbs = " | rc(r,x,y)" if pframe_mode == "multiregion" else ""
         return (
             f"{core}\n"
             "Output ONLY 1 to 3 semicolon-separated actions on ONE line with no surrounding text:\n"
-            f'click(x,y) | dbl(x,y) | rclick(x,y) | hover(x,y) | drag(x1,y1,x2,y2) | type("text",submit=0,replace=0) | key("Name") | scroll(x,y,dy){os_verbs} | wait() | done("result")'
+            f'click(x,y){reg_verbs} | dbl(x,y) | rclick(x,y) | hover(x,y) | drag(x1,y1,x2,y2) | type("text",submit=0,replace=0) | key("Name") | scroll(x,y,dy){os_verbs} | wait() | done("result")'
         )
     return (
         f"{core}\n"
@@ -287,14 +295,20 @@ def _parse_single_compact(
     s = seg.strip()
     if not s:
         return None
-    m = re.match(r"^(click|dbl|double_click|rclick|right_click|hover)\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?\s*\)$", s)
+    m = re.match(r"^(rc|rdbl|rrclick|rhover)\(\s*(\d{1,2})\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$", s)
+    if m:
+        verb_map = {"rc": "left_click", "rdbl": "double_click", "rrclick": "right_click", "rhover": "hover"}
+        verb = verb_map[m.group(1)]
+        reg_id = int(m.group(2))
+        px, py, nx, ny, _ = resolve_region_coordinate(
+            [reg_id, float(m.group(3)), float(m.group(4))], regions, width, height
+        )
+        return ActionResult(frame_id=frame_id, action=verb, x=px, y=py, norm_x=nx, norm_y=ny)
+    m = re.match(r"^(click|dbl|double_click|rclick|right_click|hover)\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$", s)
     if m:
         verb_map = {"click": "left_click", "dbl": "double_click", "rclick": "right_click"}
         verb = verb_map.get(m.group(1), m.group(1))
-        nums = [float(m.group(2)), float(m.group(3))]
-        if m.group(4) is not None:
-            nums.append(float(m.group(4)))
-        px, py, nx, ny, _ = resolve_region_coordinate(nums, regions, width, height)
+        px, py, nx, ny = norm_to_px(float(m.group(2)), float(m.group(3)), width, height)
         return ActionResult(frame_id=frame_id, action=verb, x=px, y=py, norm_x=nx, norm_y=ny)
     m = re.match(r"^drag\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\)$", s)
     if m:
@@ -367,7 +381,7 @@ def parse_compact_actions(
         return out
     # Fallback search if the model emitted brief prose before a compact call
     m = re.search(
-        r"""\b(?:click|dbl|double_click|rclick|right_click|hover|drag|type|key|scroll|app|open_app|goto|back|go_back|wait|done)\([^)\n]*\)""",
+        r"""\b(?:rc|rdbl|rrclick|rhover|click|dbl|double_click|rclick|right_click|hover|drag|type|key|scroll|app|open_app|goto|back|go_back|wait|done)\([^)\n]*\)""",
         text,
     )
     if m:
@@ -398,9 +412,13 @@ def parse_compact_action(
 def format_compact_call(call_args: dict[str, Any]) -> str:
     act = str(call_args.get("action", "wait"))
     coord = call_args.get("coordinate")
-    if act in ("left_click", "double_click", "right_click", "hover", "mouse_move") and isinstance(coord, list) and len(coord) in (2, 3):
-        v = {"left_click": "click", "double_click": "dbl", "right_click": "rclick", "mouse_move": "hover"}.get(act, act)
-        return f"{v}({','.join(str(int(round(float(c)))) for c in coord)})"
+    if act in ("left_click", "double_click", "right_click", "hover", "mouse_move") and isinstance(coord, list):
+        if len(coord) == 3:
+            rv = {"left_click": "rc", "double_click": "rdbl", "right_click": "rrclick", "hover": "rhover", "mouse_move": "rhover"}[act]
+            return f"{rv}({int(round(float(coord[0])))},{int(round(float(coord[1])))},{int(round(float(coord[2])))})"
+        if len(coord) == 2:
+            v = {"left_click": "click", "double_click": "dbl", "right_click": "rclick", "mouse_move": "hover"}.get(act, act)
+            return f"{v}({int(round(float(coord[0])))},{int(round(float(coord[1])))})"
     if act == "drag" and isinstance(coord, list) and len(coord) == 2:
         ec = call_args.get("end_coordinate") or call_args.get("to_coordinate") or [0, 0]
         return f"drag({int(round(float(coord[0])))},{int(round(float(coord[1])))},{int(round(float(ec[0])))},{int(round(float(ec[1])))})"

@@ -15,6 +15,7 @@ if not hasattr(torch.jit, "script"):
 from peft import PeftModel
 from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
+from benchmarks.path_c_train_compact_v2 import build_compact_real_examples, render_compact_prompt
 from benchmarks.path_c_train_prod import build_real_trajectory_examples, render_engine_prompt
 from pineapple.backend import build_computer_use_tool, build_system_prompt
 
@@ -54,6 +55,7 @@ def main() -> None:
     parser.add_argument("--trajs-dir", type=Path, required=True)
     parser.add_argument("--export-dir", type=Path, required=True)
     parser.add_argument("--calib-samples", type=int, default=96)
+    parser.add_argument("--compact-calib", action="store_true")
     args = parser.parse_args()
 
     import modelopt.torch.quantization as mtq
@@ -76,11 +78,16 @@ def main() -> None:
     torch.cuda.empty_cache()
     print(f"MERGED_IN_MEMORY s={time.perf_counter()-t0:.1f} gb={torch.cuda.memory_allocated()/(1024**3):.2f}", flush=True)
 
-    sys_prompt = build_system_prompt("tool", "browser", pframe_mode="multiregion")
-    tools = [build_computer_use_tool("browser")]
-    real_examples, _ = build_real_trajectory_examples(args.trajs_dir, sys_prompt, max_window_steps=4)
+    if args.compact_calib:
+        sys_prompt = build_system_prompt("compact", "browser", pframe_mode="multiregion")
+        real_examples, _ = build_compact_real_examples(args.trajs_dir, sys_prompt, max_window_steps=4)
+        tools = None
+    else:
+        sys_prompt = build_system_prompt("tool", "browser", pframe_mode="multiregion")
+        tools = [build_computer_use_tool("browser")]
+        real_examples, _ = build_real_trajectory_examples(args.trajs_dir, sys_prompt, max_window_steps=4)
     calib_items = real_examples[: args.calib_samples]
-    print(f"CALIB_READY multimodal_samples={len(calib_items)}", flush=True)
+    print(f"CALIB_READY multimodal_samples={len(calib_items)} compact={args.compact_calib}", flush=True)
 
     device = next(merged.parameters()).device
 
@@ -89,7 +96,10 @@ def main() -> None:
         t_c = time.perf_counter()
         ran = 0
         for i, item in enumerate(calib_items):
-            p_str = render_engine_prompt(processor, item["messages"], tools, use_xml_jump=item["use_xml_jump"])
+            if args.compact_calib:
+                p_str = render_compact_prompt(processor, item["messages"], use_thinking=item["use_thinking"])
+            else:
+                p_str = render_engine_prompt(processor, item["messages"], tools, use_xml_jump=item["use_xml_jump"])
             proc = processor(text=[p_str], images=item["images"], return_tensors="pt")
             if int(proc["input_ids"].shape[1]) > 4096:
                 continue

@@ -67,8 +67,17 @@ def test_tool_schema_and_action_parsing() -> None:
     assert done_act is not None and done_act.done and done_act.result == "The Girl You Lost - £12.29"
 
     assert format_compact_call({"action": "left_click", "coordinate": [500, 315]}) == "click(500,315)"
+    assert format_compact_call({"action": "left_click", "coordinate": [1, 484, 500]}) == "rc(1,484,500)"
     assert format_compact_call({"action": "type", "text": "vllm", "submit": True}) == 'type("vllm",submit=1)'
     assert format_compact_call({"action": "terminate", "result": "ok"}) == 'done("ok")'
+
+    # Type separation: click(r, x, y) with 3 args is rejected; rc(1, lx, ly) resolves inside region 1.
+    from pineapple.pframe import RegionBox
+
+    reg1 = RegionBox(region_id=1, x0=960, y0=96, x1=1152, y1=224, nx0=750, ny0=133, nx1=900, ny1=311)
+    assert parse_compact_action("click(1,966,38)", 1280, 720, 8, regions=[reg1]) is None
+    rc_act = parse_compact_action("rc(1,500,500)", 1280, 720, 9, regions=[reg1])
+    assert rc_act is not None and rc_act.action == "left_click" and rc_act.x == 1056 and rc_act.y == 160
 
 
 def test_action_repeat_escalates_only_when_stagnant_or_looping() -> None:
