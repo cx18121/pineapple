@@ -28,6 +28,8 @@ from pineapple.backend import (
 )
 
 
+from pineapple.pframe import RegionBox, build_pframe_regions, should_send_pframe
+
 DEFAULT_DFLASH_MODEL = "incoai/Qwen3.8-27B-DFlash2"
 
 
@@ -45,6 +47,11 @@ class EngineConfig:
     enable_mamba_shared_prefix_checkpoint: bool = False
     reasoning_effort: str = "low"
     s1_entropy_threshold: float = 0.85
+    pframe_mode: str = "off"
+    pframe_max_area_ratio: float = 0.35
+    pframe_max_gop: int = 7
+    lora_path: str = ""
+    max_lora_rank: int = 32
 
 
 def build_speculative_config(spec_mode: str, dflash_model: str) -> dict[str, Any] | None:
@@ -106,6 +113,7 @@ class InProcVLLMBackend:
         self._tokenizer = tokenizer
         self._sampling_cls: Any = None
         self._structured_cls: Any = None
+        self._lora_request: Any = None
         if self._engine is None:
             self._init_vllm_engine()
 
@@ -139,6 +147,13 @@ class InProcVLLMBackend:
             kwargs["prefix_match_unit"] = self.config.prefix_match_unit
         if self.config.enable_mamba_shared_prefix_checkpoint and "enable_mamba_shared_prefix_checkpoint" in supported:
             kwargs["enable_mamba_shared_prefix_checkpoint"] = True
+        if self.config.lora_path and "enable_lora" in supported:
+            from vllm.lora.request import LoRARequest
+
+            kwargs["enable_lora"] = True
+            kwargs["max_lora_rank"] = self.config.max_lora_rank
+            kwargs["max_loras"] = 2
+            self._lora_request = LoRARequest("pineapple_adapter", 1, self.config.lora_path)
 
         engine_args = AsyncEngineArgs(**kwargs)
         self._engine = AsyncLLM.from_engine_args(engine_args)
@@ -193,7 +208,7 @@ class InProcVLLMBackend:
         return self._sampling_cls(**kwargs)
 
     def open_session(self, session_id: str, config: SessionConfig) -> None:
-        sys_prompt = build_system_prompt(config.action_format, config.os_hint)
+        sys_prompt = build_system_prompt(config.action_format, config.os_hint, pframe_mode=self.config.pframe_mode)
         self._sessions[session_id] = _VLLMSession(
             config=config,
             sys_prompt=sys_prompt,
@@ -268,11 +283,15 @@ class InProcVLLMBackend:
         is_qwen = "qwen" in self.model.lower()
         use_xml_jump = is_qwen and (not compact) and (not use_thinking)
 
-        pil_img = Image.fromarray(canvas_rgb)
         env_prefix = f"[{env_state.strip()}]\n" if env_state.strip() else ""
         pending_user_msg: dict[str, Any] | None = None
+        active_regions: list[RegionBox] = []
+        sent_pframe = False
+        step_images: list[Image.Image] = []
 
         if cfg.stateless_single_frame:
+            pil_img = Image.fromarray(canvas_rgb)
+            step_images = [pil_img]
             user_suffix = "Emit one compact action." if compact else "Emit one computer_use call."
             prompt_text = f"{env_prefix}Task: {cfg.instruction}\n{user_suffix}"
             request_messages: list[dict[str, Any]] = [
@@ -290,14 +309,38 @@ class InProcVLLMBackend:
                 rollover_summary,
                 repeat_streak=eff_repeat,
             )
-            pending_user_msg = {
-                "role": "user",
-                "content": [{"type": "image"}, {"type": "text", "text": prompt_text}],
-            }
+            if self.config.pframe_mode == "multiregion" and not rollover_due and not compact:
+                regions, area_ratio = build_pframe_regions(sess.last_rgb, canvas_rgb)
+                if should_send_pframe(
+                    step_count=sess.step_count,
+                    use_thinking=use_thinking,
+                    regions=regions,
+                    area_ratio=area_ratio,
+                    pframe_streak=sess.pframe_streak,
+                    max_area_ratio=self.config.pframe_max_area_ratio,
+                    max_gop=self.config.pframe_max_gop,
+                ):
+                    sent_pframe = True
+                    active_regions = regions
+                    step_images = [r.crop_from(canvas_rgb) for r in regions]
+                    user_content: list[dict[str, Any]] = []
+                    for r in regions:
+                        user_content.append({"type": "text", "text": r.tag()})
+                        user_content.append({"type": "image"})
+                    user_content.append({"type": "text", "text": prompt_text})
+                    pending_user_msg = {"role": "user", "content": user_content}
+
+            if pending_user_msg is None:
+                pil_img = Image.fromarray(canvas_rgb)
+                step_images = [pil_img]
+                pending_user_msg = {
+                    "role": "user",
+                    "content": [{"type": "image"}, {"type": "text", "text": prompt_text}],
+                }
             base_history = [{"role": "system", "content": sess.sys_prompt}] if rollover_due else sess.messages
             base_images = [] if rollover_due else sess.images
             request_messages = [*base_history, pending_user_msg]
-            request_images = [*base_images, pil_img]
+            request_images = [*base_images, *step_images]
 
         payload_messages = (
             [*request_messages, {"role": "assistant", "content": XML_TOOL_PREFILL}]
@@ -330,7 +373,10 @@ class InProcVLLMBackend:
         final_out: Any = None
 
         try:
-            async for out in self._engine.generate(prompt_input, sampling_params, request_id=req_id):
+            gen_kwargs: dict[str, Any] = {"request_id": req_id}
+            if self._lora_request is not None:
+                gen_kwargs["lora_request"] = self._lora_request
+            async for out in self._engine.generate(prompt_input, sampling_params, **gen_kwargs):
                 final_out = out
                 outs = getattr(out, "outputs", None)
                 if outs and (getattr(outs[0], "text", "") or getattr(outs[0], "token_ids", None)):
@@ -384,7 +430,7 @@ class InProcVLLMBackend:
             "reasoning": reasoning,
             "model_used": self.model,
         }
-        return commit_and_build_action(
+        res = commit_and_build_action(
             sess=sess,
             frame_id=frame_id,
             compact=compact,
@@ -394,10 +440,16 @@ class InProcVLLMBackend:
             rollover_due=rollover_due,
             env_prefix=env_prefix,
             pending_user_msg=pending_user_msg,
-            pending_image=(None if cfg.stateless_single_frame else pil_img),
+            pending_image=None,
+            pending_images=(None if cfg.stateless_single_frame else step_images),
+            active_regions=active_regions,
             content=content,
             reasoning=reasoning,
             tool_accum={},
             telemetry=telemetry,
             dict_tool_args=True,
         )
+        if not cfg.stateless_single_frame and not res.raw_error:
+            sess.last_rgb = canvas_rgb.copy()
+            sess.pframe_streak = (sess.pframe_streak + 1) if sent_pframe else 0
+        return res

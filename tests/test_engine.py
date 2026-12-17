@@ -223,3 +223,72 @@ def test_inproc_concurrent_c8_and_server_abort() -> None:
                 assert len(sess.images) == 1 and len(sess.state_tracker.history) == 1
 
     asyncio.run(run_abort())
+
+
+def test_inproc_multiregion_pframe_and_s2_keyframe_reset() -> None:
+    tok = _FakeTokenizer()
+
+    class _PFrameFakeLLM(_FakeAsyncLLM):
+        async def generate(self, prompt_input, sampling_params, request_id, **kwargs):
+            imgs = prompt_input["multi_modal_data"]["image"]
+            self.seen_prompts.append(
+                {
+                    "req_id": request_id,
+                    "prompt": prompt_input["prompt"],
+                    "images": list(imgs),
+                    "sizes": [im.size for im in imgs],
+                }
+            )
+            step = len(self.seen_prompts) - 1
+            if step == 1:
+                text = "\nleft_click\n</parameter>\n<parameter=coordinate>\n[1, 500, 500]\n</parameter>\n</function>\n</tool_call>"
+            elif step == 2:
+                text = (
+                    "<think>Check full frame.</think>\n"
+                    "<tool_call>\n<function=computer_use>\n<parameter=action>\nleft_click\n</parameter>\n"
+                    "<parameter=coordinate>\n[500, 500]\n</parameter>\n</function>\n</tool_call>"
+                )
+            else:
+                text = "\nwait\n</parameter>\n</function>\n</tool_call>"
+            yield _FakeRequestOutput(
+                outputs=[_FakeCompletion(text=text, token_ids=[1, 2, 3], logprobs=[])],
+                prompt_token_ids=list(range(1000)),
+                num_cached_tokens=800 if step > 0 else 0,
+            )
+
+    eng = _PFrameFakeLLM()
+    be = InProcVLLMBackend(
+        config=EngineConfig(pframe_mode="multiregion", pframe_max_area_ratio=0.35, pframe_max_gop=7),
+        engine=eng,
+        tokenizer=tok,
+    )
+
+    async def run() -> None:
+        cfg = SessionConfig(width=1280, height=720, instruction="Click button", os_hint="browser", action_format="tool")
+        be.open_session("mr", cfg)
+        f0 = np.full((720, 1280, 3), 240, dtype=np.uint8)
+        f1 = f0.copy()
+        # Dirty box at x=[960..1088], y=[128..192] -> with halo=1 (32px), crop is x=[928..1120], y=[96..224] (center 1024, 160)
+        f1[128:192, 960:1088] = (220, 40, 40)
+
+        r0 = await be.step("mr", f0, 0)
+        assert r0.action == "wait" and eng.seen_prompts[0]["sizes"] == [(1280, 720)]
+        assert be._sessions["mr"].pframe_streak == 0
+
+        r1 = await be.step("mr", f1, 1)
+        assert r1.action == "left_click"
+        # Step 1 sent a small crop instead of full 1280x720!
+        assert eng.seen_prompts[1]["sizes"][1] != (1280, 720)
+        assert eng.seen_prompts[1]["sizes"][1][0] <= 256 and eng.seen_prompts[1]["sizes"][1][1] <= 192
+        assert abs(r1.x - 1024) <= 2 and abs(r1.y - 160) <= 2
+        assert be._sessions["mr"].pframe_streak == 1
+
+        # Step 2 forces S2 thinking -> must auto-reset to full 1280x720 I-frame and reset pframe_streak=0!
+        f2 = f1.copy()
+        f2[200:260, 960:1088] = (30, 120, 220)
+        r2 = await be.step("mr", f2, 2, force_thinking=True)
+        assert r2.thinking_used is True
+        assert eng.seen_prompts[2]["sizes"][-1] == (1280, 720)
+        assert be._sessions["mr"].pframe_streak == 0
+
+    asyncio.run(run())

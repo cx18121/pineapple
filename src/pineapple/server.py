@@ -168,6 +168,8 @@ def main() -> None:
     parser.add_argument("--max-num-seqs", type=int, default=16)
     parser.add_argument("--prefix-match-unit", type=int, default=None)
     parser.add_argument("--mamba-shared-prefix-checkpoint", action="store_true")
+    parser.add_argument("--pframe-mode", choices=["off", "multiregion"], default="off")
+    parser.add_argument("--lora-path", default="")
     args = parser.parse_args()
 
     backend: SessionBackend
@@ -186,6 +188,8 @@ def main() -> None:
                 enable_mamba_shared_prefix_checkpoint=args.mamba_shared_prefix_checkpoint,
                 reasoning_effort=args.reasoning_effort,
                 s1_entropy_threshold=args.s1_entropy_threshold,
+                pframe_mode=args.pframe_mode,
+                lora_path=args.lora_path,
             )
         )
     else:

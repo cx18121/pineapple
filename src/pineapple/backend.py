@@ -14,6 +14,7 @@ import httpx
 import numpy as np
 from PIL import Image
 
+from pineapple.pframe import RegionBox, resolve_region_coordinate
 from pineapple.protocol import VisualStateTracker
 
 
@@ -96,11 +97,16 @@ FLOAT_ROUND_SPEC = {
 }
 
 
-def build_system_prompt(action_format: str, os_hint: str) -> str:
+def build_system_prompt(action_format: str, os_hint: str, pframe_mode: str = "off") -> str:
     env_label = "macOS desktop" if os_hint == "macos" else "web browser viewport"
     mac_rule = (
         "\n4. On macOS, use action='open_app' with app='<AppName>' to focus or launch apps directly instead of cmd+tab or menu icons, and always use Cmd (never Ctrl/Alt) for macOS shortcuts (Cmd+L URL bar, Cmd+T new tab, Cmd+N new note)."
         if os_hint == "macos"
+        else ""
+    )
+    pframe_rule = (
+        "\nWhen changed region crops R1..RN are shown instead of a full screen, emit coordinate=[r, x, y] in region r's 0..1000 frame (or [x, y] for coordinates on the latest full keyframe)."
+        if pframe_mode == "multiregion"
         else ""
     )
     core = (
@@ -109,7 +115,7 @@ def build_system_prompt(action_format: str, os_hint: str) -> str:
         "1. Ground both actions and any content you write strictly in what is visibly loaded on screen. Never guess coordinates for unseen elements or fill in unverified information from memory; if a target app is not visible, switch to or launch it first, and if content is still loading, wait until real data appears.\n"
         "2. Verify visual progress after every step. If a prior action had no visible effect or misfired, never repeat it unchanged; diagnose what happened from the current screen and switch strategy.\n"
         "3. Prefer direct native shortcuts over hunting through menus, aim clicks at the geometric center of controls, and terminate only once the full goal is visibly complete on screen."
-        f"{mac_rule}"
+        f"{mac_rule}{pframe_rule}"
     )
     if action_format == "compact":
         return (
@@ -292,19 +298,27 @@ def parse_action_args(
     width: int,
     height: int,
     frame_id: int,
+    regions: list[RegionBox] | tuple[RegionBox, ...] = (),
 ) -> ActionResult:
     act = str(args.get("action", "wait"))
     if act == "mouse_move":
         act = "hover"
     coord = args.get("coordinate")
+    raw_reg = args.get("region")
+    explicit_reg: int | None = None
+    if raw_reg is not None:
+        try:
+            explicit_reg = int(raw_reg)
+        except Exception:
+            explicit_reg = None
     px_x, px_y, nx, ny = 0, 0, 0, 0
-    has_coord = isinstance(coord, list) and len(coord) == 2
+    has_coord = isinstance(coord, list) and len(coord) in (2, 3)
     if has_coord:
-        px_x, px_y, nx, ny = norm_to_px(float(coord[0]), float(coord[1]), width, height)
+        px_x, px_y, nx, ny, _ = resolve_region_coordinate(coord, regions, width, height, explicit_region=explicit_reg)
     end_coord = args.get("end_coordinate") or args.get("to_coordinate")
     ex, ey, enx, eny = 0, 0, 0, 0
-    if isinstance(end_coord, list) and len(end_coord) == 2:
-        ex, ey, enx, eny = norm_to_px(float(end_coord[0]), float(end_coord[1]), width, height)
+    if isinstance(end_coord, list) and len(end_coord) in (2, 3):
+        ex, ey, enx, eny, _ = resolve_region_coordinate(end_coord, regions, width, height, explicit_region=explicit_reg)
     if act == "type" and has_coord:
         act = "type_at"
     text = str(args.get("text") or "").replace("\\n", "\n")
@@ -502,6 +516,8 @@ class _VLLMSession:
     last_action_sig: tuple[Any, ...] | None = None
     last_action_summary: str = ""
     repeat_streak: int = 0
+    last_rgb: np.ndarray | None = None
+    pframe_streak: int = 0
 
 
 def commit_and_build_action(
@@ -520,6 +536,8 @@ def commit_and_build_action(
     tool_accum: dict[int, dict[str, Any]],
     telemetry: dict[str, Any],
     dict_tool_args: bool = False,
+    pending_images: list[Image.Image] | None = None,
+    active_regions: list[RegionBox] | tuple[RegionBox, ...] = (),
 ) -> ActionResult:
     cfg = sess.config
     if use_thinking and reasoning:
@@ -594,7 +612,10 @@ def commit_and_build_action(
         raw_error = f"missing_tool_call:{content[:120]}"
 
     if parsed_calls:
-        action_objs = [parse_action_args(c_args, cfg.width, cfg.height, frame_id) for _, c_args in parsed_calls]
+        action_objs = [
+            parse_action_args(c_args, cfg.width, cfg.height, frame_id, regions=active_regions)
+            for _, c_args in parsed_calls
+        ]
         base = action_objs[0]
         if len(action_objs) > 1 and not base.done:
             extras: list[dict[str, Any]] = []
@@ -618,7 +639,9 @@ def commit_and_build_action(
                 if pending_user_msg is not None
                 else {"role": "user", "content": f"{env_prefix}[S1 observation]"}
             )
-            if pending_image is not None:
+            if pending_images:
+                sess.images.extend(pending_images)
+            elif pending_image is not None:
                 sess.images.append(pending_image)
             assistant_msg = {
                 "role": "assistant",
@@ -645,7 +668,7 @@ def commit_and_build_action(
                 sess.last_action_sig = sig
                 sess.repeat_streak = 1
             chain_summary = " + ".join(
-                format_action_summary(parse_action_args(c_args, cfg.width, cfg.height, frame_id))
+                format_action_summary(parse_action_args(c_args, cfg.width, cfg.height, frame_id, regions=active_regions))
                 for _, c_args in parsed_calls
             )
             sess.last_action_summary = chain_summary

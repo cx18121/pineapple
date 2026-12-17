@@ -1074,10 +1074,18 @@ async def run_stream_benchmark(
 
                 step_ms = (time.perf_counter() - s0) * 1000.0
                 e2e_step_ms_list.append(step_ms)
+                frame_file = ""
+                if getattr(args, "frames_dir", None):
+                    args.frames_dir.mkdir(parents=True, exist_ok=True)
+                    f_path = args.frames_dir / f"step_{step_idx:03d}.png"
+                    Image.fromarray(rgb).save(f_path)
+                    frame_file = f_path.name
                 if getattr(args, "trace_out", None):
                     trace_rows.append(
                         {
                             "step": step_idx,
+                            "frame_file": frame_file,
+                            "instruction": instruction,
                             "env_state": env_text,
                             "packet_type": pkt_kind,
                             "packet_bytes": len(pkt),
@@ -1265,6 +1273,7 @@ def main() -> None:
     parser.add_argument("--idle-check-s", type=float, default=0.0)
     parser.add_argument("--turnbased-pause-ms", type=int, default=250)
     parser.add_argument("--screenshot-out", type=Path, default=None)
+    parser.add_argument("--frames-dir", type=Path, default=None)
     parser.add_argument("--trace-out", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
