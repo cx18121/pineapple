@@ -118,10 +118,11 @@ def build_system_prompt(action_format: str, os_hint: str, pframe_mode: str = "of
         f"{mac_rule}{pframe_rule}"
     )
     if action_format == "compact":
+        os_verbs = ' | app("Name")' if os_hint == "macos" else ' | goto("url") | back()'
         return (
             f"{core}\n"
-            "Output ONLY one compact action with no surrounding text:\n"
-            "click(x,y) | double_click(x,y) | right_click(x,y) | hover(x,y) | drag(x1,y1,x2,y2) | type(x,y,\"text\") | type(\"text\") | key(Name) | scroll(x,y,dy) | wait() | done()"
+            "Output ONLY 1 to 3 semicolon-separated actions on ONE line with no surrounding text:\n"
+            f'click(x,y) | dbl(x,y) | rclick(x,y) | hover(x,y) | drag(x1,y1,x2,y2) | type("text",submit=0,replace=0) | key("Name") | scroll(x,y,dy){os_verbs} | wait() | done("result")'
         )
     return (
         f"{core}\n"
@@ -241,14 +242,61 @@ def parse_xml_tool_call(text: str) -> dict[str, Any] | None:
     return calls[0] if calls else None
 
 
-def parse_compact_action(text: str, width: int, height: int, frame_id: int) -> ActionResult | None:
-    s = text.strip()
-    m = re.search(r"\b(click|double_click|right_click|hover)\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\)", s)
+def _split_compact_chain(text: str) -> list[str]:
+    line = text.strip().splitlines()[0].strip() if text.strip() else ""
+    parts: list[str] = []
+    cur: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in line:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and quote is not None:
+            cur.append(ch)
+            escaped = True
+            continue
+        if ch in ('"', "'"):
+            if quote is None:
+                quote = ch
+            elif quote == ch:
+                quote = None
+            cur.append(ch)
+            continue
+        if ch == ";" and quote is None:
+            seg = "".join(cur).strip()
+            if seg:
+                parts.append(seg)
+            cur = []
+            continue
+        cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_single_compact(
+    seg: str,
+    width: int,
+    height: int,
+    frame_id: int,
+    regions: list[RegionBox] | tuple[RegionBox, ...] = (),
+) -> ActionResult | None:
+    s = seg.strip()
+    if not s:
+        return None
+    m = re.match(r"^(click|dbl|double_click|rclick|right_click|hover)\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?\s*\)$", s)
     if m:
-        verb = "left_click" if m.group(1) == "click" else m.group(1)
-        px, py, nx, ny = norm_to_px(float(m.group(2)), float(m.group(3)), width, height)
+        verb_map = {"click": "left_click", "dbl": "double_click", "rclick": "right_click"}
+        verb = verb_map.get(m.group(1), m.group(1))
+        nums = [float(m.group(2)), float(m.group(3))]
+        if m.group(4) is not None:
+            nums.append(float(m.group(4)))
+        px, py, nx, ny, _ = resolve_region_coordinate(nums, regions, width, height)
         return ActionResult(frame_id=frame_id, action=verb, x=px, y=py, norm_x=nx, norm_y=ny)
-    m = re.search(r"\bdrag\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\)", s)
+    m = re.match(r"^drag\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\)$", s)
     if m:
         px, py, nx, ny = norm_to_px(float(m.group(1)), float(m.group(2)), width, height)
         ex, ey, enx, eny = norm_to_px(float(m.group(3)), float(m.group(4)), width, height)
@@ -264,25 +312,127 @@ def parse_compact_action(text: str, width: int, height: int, frame_id: int) -> A
             norm_end_x=enx,
             norm_end_y=eny,
         )
-    m = re.search(r'\btype\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*"([^"]*)"\s*\)', s)
+    m = re.match(r'^type\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*"((?:\\.|[^"\\])*)"(.*)\)$', s)
     if m:
         px, py, nx, ny = norm_to_px(float(m.group(1)), float(m.group(2)), width, height)
-        return ActionResult(frame_id=frame_id, action="type_at", x=px, y=py, norm_x=nx, norm_y=ny, text=m.group(3))
-    m = re.search(r'\btype\(\s*"([^"]*)"\s*\)', s)
+        txt = m.group(3).replace('\\"', '"').replace("\\n", "\n")
+        flags = m.group(4)
+        sub = bool(re.search(r"submit\s*=\s*(1|true)", flags, re.I))
+        rep = bool(re.search(r"replace\s*=\s*(1|true)", flags, re.I))
+        return ActionResult(frame_id=frame_id, action="type_at", x=px, y=py, norm_x=nx, norm_y=ny, text=txt, submit=sub, replace=rep)
+    m = re.match(r'^type\(\s*"((?:\\.|[^"\\])*)"(.*)\)$', s)
     if m:
-        return ActionResult(frame_id=frame_id, action="type", text=m.group(1))
-    m = re.search(r"""\bkey\(\s*["']?([A-Za-z0-9_+\- ]+)["']?\s*\)""", s)
+        txt = m.group(1).replace('\\"', '"').replace("\\n", "\n")
+        flags = m.group(2)
+        sub = bool(re.search(r"submit\s*=\s*(1|true)", flags, re.I))
+        rep = bool(re.search(r"replace\s*=\s*(1|true)", flags, re.I))
+        return ActionResult(frame_id=frame_id, action="type", text=txt, submit=sub, replace=rep)
+    m = re.match(r"""^key\(\s*["']?([A-Za-z0-9_+\- ]+)["']?\s*\)$""", s)
     if m:
         return ActionResult(frame_id=frame_id, action="key", key=m.group(1).strip())
-    m = re.search(r"\bscroll\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(-?\d{1,4})\s*\)", s)
+    m = re.match(r"^scroll\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(-?\d{1,5})\s*\)$", s)
     if m:
         px, py, nx, ny = norm_to_px(float(m.group(1)), float(m.group(2)), width, height)
         return ActionResult(frame_id=frame_id, action="scroll", x=px, y=py, norm_x=nx, norm_y=ny, scroll_dy=int(m.group(3)))
-    if re.search(r"\bwait\(\s*\)", s):
+    m = re.match(r"""^(?:app|open_app)\(\s*["']([^"']+)["']\s*\)$""", s)
+    if m:
+        return ActionResult(frame_id=frame_id, action="open_app", app=m.group(1).strip())
+    m = re.match(r"""^goto\(\s*["']([^"']+)["']\s*\)$""", s)
+    if m:
+        return ActionResult(frame_id=frame_id, action="goto", url=m.group(1).strip())
+    if re.match(r"^(?:back|go_back)\(\s*\)$", s):
+        return ActionResult(frame_id=frame_id, action="go_back")
+    if re.match(r"^wait\(\s*\)$", s):
         return ActionResult(frame_id=frame_id, action="wait")
-    if re.search(r"\bdone\(\s*\)", s):
-        return ActionResult(frame_id=frame_id, action="terminate", done=True, status="success")
+    m = re.match(r'^done\(\s*(?:"((?:\\.|[^"\\])*)")?\s*\)$', s)
+    if m:
+        res_txt = (m.group(1) or "").replace('\\"', '"').replace("\\n", "\n")
+        return ActionResult(frame_id=frame_id, action="terminate", done=True, status="success", result=res_txt)
     return None
+
+
+def parse_compact_actions(
+    text: str,
+    width: int,
+    height: int,
+    frame_id: int,
+    regions: list[RegionBox] | tuple[RegionBox, ...] = (),
+) -> list[ActionResult]:
+    out: list[ActionResult] = []
+    for seg in _split_compact_chain(text)[:4]:
+        parsed = _parse_single_compact(seg, width, height, frame_id, regions=regions)
+        if parsed is not None:
+            out.append(parsed)
+    if out:
+        return out
+    # Fallback search if the model emitted brief prose before a compact call
+    m = re.search(
+        r"""\b(?:click|dbl|double_click|rclick|right_click|hover|drag|type|key|scroll|app|open_app|goto|back|go_back|wait|done)\([^)\n]*\)""",
+        text,
+    )
+    if m:
+        parsed = _parse_single_compact(m.group(0), width, height, frame_id, regions=regions)
+        if parsed is not None:
+            return [parsed]
+    return []
+
+
+def parse_compact_action(
+    text: str,
+    width: int,
+    height: int,
+    frame_id: int,
+    regions: list[RegionBox] | tuple[RegionBox, ...] = (),
+) -> ActionResult | None:
+    actions = parse_compact_actions(text, width, height, frame_id, regions=regions)
+    if not actions:
+        return None
+    base = actions[0]
+    if len(actions) > 1 and not base.done:
+        extras = [a.to_dict() for a in actions[1:] if not a.done]
+        if extras:
+            base = replace(base, extra_actions=extras)
+    return base
+
+
+def format_compact_call(call_args: dict[str, Any]) -> str:
+    act = str(call_args.get("action", "wait"))
+    coord = call_args.get("coordinate")
+    if act in ("left_click", "double_click", "right_click", "hover", "mouse_move") and isinstance(coord, list) and len(coord) in (2, 3):
+        v = {"left_click": "click", "double_click": "dbl", "right_click": "rclick", "mouse_move": "hover"}.get(act, act)
+        return f"{v}({','.join(str(int(round(float(c)))) for c in coord)})"
+    if act == "drag" and isinstance(coord, list) and len(coord) == 2:
+        ec = call_args.get("end_coordinate") or call_args.get("to_coordinate") or [0, 0]
+        return f"drag({int(round(float(coord[0])))},{int(round(float(coord[1])))},{int(round(float(ec[0])))},{int(round(float(ec[1])))})"
+    if act == "type":
+        txt = str(call_args.get("text") or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        flags = []
+        if _as_bool(call_args.get("replace", False)):
+            flags.append("replace=1")
+        if _as_bool(call_args.get("submit", False)):
+            flags.append("submit=1")
+        suffix = ("," + ",".join(flags)) if flags else ""
+        return f'type("{txt}"{suffix})'
+    if act == "key":
+        keys = call_args.get("keys")
+        k = "+".join(str(x) for x in keys) if isinstance(keys, list) else str(keys or "")
+        return f'key("{k}")'
+    if act == "scroll":
+        cx, cy = (int(round(float(coord[0]))), int(round(float(coord[1])))) if (isinstance(coord, list) and len(coord) >= 2) else (500, 500)
+        dy = int(round(float(call_args.get("pixels") or 0)))
+        return f"scroll({cx},{cy},{dy})"
+    if act == "open_app":
+        app = str(call_args.get("app") or call_args.get("text") or "").replace('"', '\\"')
+        return f'app("{app}")'
+    if act == "goto":
+        url = str(call_args.get("url") or call_args.get("text") or "").replace('"', '\\"')
+        return f'goto("{url}")'
+    if act == "go_back":
+        return "back()"
+    if act == "terminate":
+        res = str(call_args.get("result") or call_args.get("text") or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+        return f'done("{res}")' if res else "done()"
+    return "wait()"
 
 
 def _as_bool(v: Any) -> bool:
@@ -545,7 +695,7 @@ def commit_and_build_action(
     sess.last_prompt_tokens = int(telemetry.get("prompt_tokens", 0))
 
     if compact:
-        parsed_compact = parse_compact_action(content, cfg.width, cfg.height, frame_id)
+        parsed_compact = parse_compact_action(content, cfg.width, cfg.height, frame_id, regions=active_regions)
         if not cfg.stateless_single_frame:
             if parsed_compact is not None:
                 if rollover_due:
@@ -557,13 +707,23 @@ def commit_and_build_action(
                     if pending_user_msg is not None
                     else {"role": "user", "content": f"{env_prefix}[S1 observation]"}
                 )
-                if pending_image is not None:
+                if pending_images:
+                    sess.images.extend(pending_images)
+                elif pending_image is not None:
                     sess.images.append(pending_image)
                 assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
                 if reasoning:
                     assistant_msg["reasoning_content"] = reasoning
                 sess.messages.append(assistant_msg)
-                sess.recent_actions.append(format_action_summary(parsed_compact))
+                sig = action_signature(parsed_compact)
+                if not parsed_compact.extra_actions and sig == sess.last_action_sig and parsed_compact.action != "scroll":
+                    sess.repeat_streak += 1
+                else:
+                    sess.last_action_sig = sig
+                    sess.repeat_streak = 1
+                summary = format_action_summary(parsed_compact)
+                sess.last_action_summary = summary
+                sess.recent_actions.append(summary)
                 sess.recent_actions = sess.recent_actions[-6:]
                 sess.step_count += 1
             else:

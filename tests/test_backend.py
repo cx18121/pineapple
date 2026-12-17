@@ -15,6 +15,7 @@ from pineapple.backend import (
     build_computer_use_tool,
     build_stateful_prompt_text,
     effective_repeat_streak,
+    format_compact_call,
     parse_action_args,
     parse_compact_action,
     select_escalation_reason,
@@ -52,6 +53,22 @@ def test_tool_schema_and_action_parsing() -> None:
 
     quoted_key = parse_compact_action('key("ArrowDown")', 1280, 720, 5)
     assert quoted_key is not None and quoted_key.action == "key" and quoted_key.key == "ArrowDown"
+
+    chained = parse_compact_action(
+        'click(500,262); type("a; b",replace=1,submit=1); app("Helium")', 1280, 720, 6
+    )
+    assert chained is not None and chained.action == "left_click" and chained.x == 640
+    assert len(chained.extra_actions) == 2
+    assert chained.extra_actions[0]["action"] == "type" and chained.extra_actions[0]["text"] == "a; b"
+    assert chained.extra_actions[0]["replace"] is True and chained.extra_actions[0]["submit"] is True
+    assert chained.extra_actions[1]["action"] == "open_app" and chained.extra_actions[1]["app"] == "Helium"
+
+    done_act = parse_compact_action('done("The Girl You Lost - £12.29")', 1280, 720, 7)
+    assert done_act is not None and done_act.done and done_act.result == "The Girl You Lost - £12.29"
+
+    assert format_compact_call({"action": "left_click", "coordinate": [500, 315]}) == "click(500,315)"
+    assert format_compact_call({"action": "type", "text": "vllm", "submit": True}) == 'type("vllm",submit=1)'
+    assert format_compact_call({"action": "terminate", "result": "ok"}) == 'done("ok")'
 
 
 def test_action_repeat_escalates_only_when_stagnant_or_looping() -> None:

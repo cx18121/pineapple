@@ -242,11 +242,16 @@ class InProcVLLMBackend:
         if tools:
             tpl_kwargs["tools"] = tools
         if is_qwen:
-            tpl_kwargs["enable_thinking"] = (use_thinking if compact else True)
+            tpl_kwargs["enable_thinking"] = True
             tpl_kwargs["preserve_thinking"] = True
-            if not compact and self.reasoning_effort:
+            if self.reasoning_effort:
                 tpl_kwargs["reasoning_effort"] = self.reasoning_effort
-        return str(tok.apply_chat_template(payload_messages, **tpl_kwargs))
+        rendered = str(tok.apply_chat_template(payload_messages, **tpl_kwargs))
+        if is_qwen and compact and not use_thinking:
+            # Constant prefix with S2: close the empty <think> block cleanly without flipping enable_thinking
+            if not rendered.rstrip().endswith("</think>"):
+                rendered = f"{rendered}\n</think>\n"
+        return rendered
 
     async def step(
         self,
@@ -309,7 +314,7 @@ class InProcVLLMBackend:
                 rollover_summary,
                 repeat_streak=eff_repeat,
             )
-            if self.config.pframe_mode == "multiregion" and not rollover_due and not compact:
+            if self.config.pframe_mode == "multiregion" and not rollover_due:
                 regions, area_ratio = build_pframe_regions(sess.last_rgb, canvas_rgb)
                 if should_send_pframe(
                     step_count=sess.step_count,
@@ -351,9 +356,14 @@ class InProcVLLMBackend:
         prompt_str = self._render_prompt(payload_messages, tools, compact, use_thinking, use_xml_jump)
 
         stuck_level = max(revisits, eff_repeat)
-        max_tokens = cfg.max_tokens_think if use_thinking else (32 if compact else cfg.max_tokens_act)
-        stop = ["</function>"] if (use_xml_jump and cfg.stateless_single_frame) else None
-        regex = COMPACT_ACTION_REGEX if (compact and not use_thinking) else None
+        max_tokens = cfg.max_tokens_think if use_thinking else (96 if compact else cfg.max_tokens_act)
+        if use_xml_jump and cfg.stateless_single_frame:
+            stop: list[str] | None = ["</function>"]
+        elif compact and not use_thinking:
+            stop = ["\n"]
+        else:
+            stop = None
+        regex = COMPACT_ACTION_REGEX if (compact and cfg.stateless_single_frame and not use_thinking) else None
         sampling_params = self._make_sampling_params(
             max_tokens=max_tokens,
             temperature=(0.4 if stuck_level >= 2 else 0.0),
