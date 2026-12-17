@@ -544,12 +544,41 @@ class InProcVLLMBackend:
         action_entropy, min_top1_prob = token_entropy_stats(logprob_items)
         sess.last_entropy = 0.0 if use_thinking else action_entropy
 
+        prompt_opened_think = prompt_str.rstrip().endswith("<think>")
         if use_xml_jump:
             reasoning, content = "", raw_text.strip()
-        elif use_thinking:
-            reasoning, content = split_think_and_content(raw_text, expect_think=True)
+        elif prompt_opened_think and "</think>" not in raw_text:
+            reasoning = raw_text.strip()
+            cont_prompt: dict[str, Any] = {
+                "prompt": f"{prompt_str}{raw_text}\n</think>\n",
+                "multi_modal_data": {"image": request_images},
+            }
+            if self.config.use_mm_uuids and request_uuids:
+                cont_prompt["multi_modal_uuids"] = {"image": request_uuids}
+            cont_params = self._make_sampling_params(
+                max_tokens=(96 if compact else cfg.max_tokens_act),
+                temperature=0.0,
+                presence_penalty=0.0,
+                want_logprobs=False,
+                stop=(["\n"] if compact else None),
+                regex=None,
+            )
+            cont_req_id = f"{session_id}_{frame_id}_bf_{uuid.uuid4().hex[:6]}"
+            cont_out: Any = None
+            cont_kwargs: dict[str, Any] = {"request_id": cont_req_id}
+            if self._lora_request is not None:
+                cont_kwargs["lora_request"] = self._lora_request
+            cont_input = await self._prepare_engine_input(cont_prompt)
+            async for out in self._engine.generate(cont_input, cont_params, **cont_kwargs):
+                cont_out = out
+            cont_comp = cont_out.outputs[0] if (cont_out is not None and getattr(cont_out, "outputs", None)) else None
+            content = str(getattr(cont_comp, "text", "") or "").strip()
+            completion_tokens += len(getattr(cont_comp, "token_ids", None) or [])
+            t_end = time.perf_counter()
+            decode_ms = max(0.0, (t_end - req_t0) * 1000.0 - ttft_ms)
+            server_ms = (t_end - t_start) * 1000.0
         else:
-            reasoning, content = split_think_and_content(raw_text)
+            reasoning, content = split_think_and_content(raw_text, prompt_opened_think=prompt_opened_think)
 
         telemetry: dict[str, Any] = {
             "server_ms": server_ms,

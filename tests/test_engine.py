@@ -368,3 +368,39 @@ def test_inproc_uses_renderer_render_cmpl_async() -> None:
 
     asyncio.run(run())
 
+
+def test_inproc_budget_forcing_closes_truncated_think() -> None:
+    class _OpenThinkTokenizer(_FakeTokenizer):
+        def apply_chat_template(self, messages, **kwargs) -> str:
+            return super().apply_chat_template(messages, **kwargs) + "\n<think>"
+
+    class _TruncatedThinkLLM(_FakeAsyncLLM):
+        async def generate(self, prompt_input, sampling_params, request_id, **kwargs):
+            self.seen_prompts.append({"req_id": request_id, "prompt": prompt_input["prompt"]})
+            if len(self.seen_prompts) == 1:
+                text = "Looking at the screen, I see the submit button at (500, 300)..."
+            else:
+                text = "click(500,300)"
+            yield _FakeRequestOutput(
+                outputs=[_FakeCompletion(text=text, token_ids=[1, 2, 3], logprobs=[])],
+                prompt_token_ids=list(range(900)),
+                num_cached_tokens=850 if len(self.seen_prompts) > 1 else 0,
+            )
+
+    eng = _TruncatedThinkLLM()
+    be = InProcVLLMBackend(
+        config=EngineConfig(model="nvidia/Qwen3.8-27B-NVFP4"),
+        engine=eng,
+        tokenizer=_OpenThinkTokenizer(),
+    )
+
+    async def run() -> None:
+        be.open_session("bf", SessionConfig(width=1280, height=720, instruction="Click submit", action_format="compact"))
+        res = await be.step("bf", np.zeros((720, 1280, 3), dtype=np.uint8), 0, force_thinking=True)
+        assert res.action == "left_click" and res.x == 640 and res.y == 216
+        assert len(eng.seen_prompts) == 2
+        assert eng.seen_prompts[1]["prompt"].endswith("\n</think>\n")
+        assert res.reasoning.startswith("Looking at the screen")
+
+    asyncio.run(run())
+

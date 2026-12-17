@@ -443,21 +443,14 @@ def parse_compact_actions(
     frame_id: int,
     regions: list[RegionBox] | tuple[RegionBox, ...] = (),
 ) -> list[ActionResult]:
-    out: list[ActionResult] = []
-    for seg in _split_compact_chain(text)[:4]:
-        parsed = _parse_single_compact(seg, width, height, frame_id, regions=regions)
-        if parsed is not None:
-            out.append(parsed)
-    if out:
-        return out
-    m = re.search(
-        r"""\b(?:rc|rdbl|rtriple|rrclick|rhover|click|dbl|double_click|triple|triple_click|rclick|right_click|hover|drag|type|key|scroll|app|open_app|goto|back|go_back|wait|done|fail)\([^)\n]*\)""",
-        text,
-    )
-    if m:
-        parsed = _parse_single_compact(m.group(0), width, height, frame_id, regions=regions)
-        if parsed is not None:
-            return [parsed]
+    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+    for line in reversed(lines):
+        segs = _split_compact_chain(line)[:4]
+        if not segs:
+            continue
+        parsed_line = [_parse_single_compact(seg, width, height, frame_id, regions=regions) for seg in segs]
+        if all(p is not None for p in parsed_line):
+            return [p for p in parsed_line if p is not None]
     return []
 
 
@@ -616,14 +609,14 @@ def build_rollover_summary(sess: _VLLMSession) -> str:
     return " ".join(bits)
 
 
-def split_think_and_content(raw_text: str, *, expect_think: bool = False) -> tuple[str, str]:
+def split_think_and_content(raw_text: str, *, prompt_opened_think: bool = False) -> tuple[str, str]:
     if "</think>" in raw_text:
         head, tail = raw_text.split("</think>", 1)
         head = head.split("<think>", 1)[-1]
         return head.strip(), tail.strip()
     if "<think>" in raw_text:
         return raw_text.split("<think>", 1)[-1].strip(), ""
-    if expect_think:
+    if prompt_opened_think:
         return raw_text.strip(), ""
     return "", raw_text.strip()
 

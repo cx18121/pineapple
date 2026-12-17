@@ -157,10 +157,17 @@ def test_token_entropy_ignores_coordinate_digits_and_quoted_text() -> None:
     assert h_verb > 0.90
 
     from pineapple.backend import split_think_and_content
-    r_trunc, c_trunc = split_think_and_content("Looking at the screen, I should click...", expect_think=True)
+    r_trunc, c_trunc = split_think_and_content("Looking at the screen, I should click...", prompt_opened_think=True)
     assert r_trunc.startswith("Looking at") and c_trunc == ""
-    r_ok, c_ok = split_think_and_content("<think>Plan</think>\nclick(500,300)", expect_think=True)
+    r_nonqwen, c_nonqwen = split_think_and_content("click(500,300)", prompt_opened_think=False)
+    assert r_nonqwen == "" and c_nonqwen == "click(500,300)"
+    r_ok, c_ok = split_think_and_content("<think>Plan</think>\nclick(500,300)", prompt_opened_think=True)
     assert r_ok == "Plan" and c_ok == "click(500,300)"
+    # Prose mentioning a compact call mid-sentence must NOT be executed
+    assert parse_compact_action('I should probably run type("hello") next.', 1280, 720, 19) is None
+    # Clean final action line after brief lead-in line parses cleanly
+    lead = parse_compact_action("Next step:\nclick(500,300); key(\"Enter\")", 1280, 720, 20)
+    assert lead is not None and lead.action == "left_click" and len(lead.extra_actions) == 1
 
 
 def test_action_repeat_escalates_only_when_stagnant_or_looping() -> None:
