@@ -174,7 +174,12 @@ def main() -> None:
     parser.add_argument("--max-model-len", type=int, default=dflt.max_model_len)
     parser.add_argument("--gpu-memory-utilization", type=float, default=dflt.gpu_memory_utilization)
     parser.add_argument("--max-num-seqs", type=int, default=dflt.max_num_seqs)
-    parser.add_argument("--prefix-match-unit", type=int, default=dflt.prefix_match_unit)
+    parser.add_argument(
+        "--prefix-match-unit",
+        type=int,
+        default=dflt.prefix_match_unit,
+        help="Fine-grained prefix-cache unit in tokens (e.g. 64; with --spec-mode dflash2, requires cx18121/vllm branch dflash-prefix-match-unit).",
+    )
     parser.add_argument("--mamba-shared-prefix-checkpoint", action="store_true")
     parser.add_argument("--pframe-mode", choices=["off", "multiregion"], default=dflt.pframe_mode)
     parser.add_argument("--pframe-min-crop-px", type=int, default=dflt.pframe_min_crop_px)
