@@ -673,6 +673,7 @@ class _VLLMSession:
     sys_prompt: str
     messages: list[dict[str, Any]] = field(default_factory=list)
     images: list[Image.Image] = field(default_factory=list)
+    image_uuids: list[str] = field(default_factory=list)
     state_tracker: VisualStateTracker = field(default_factory=VisualStateTracker)
     step_count: int = 0
     last_prompt_tokens: int = 0
@@ -705,6 +706,7 @@ def commit_and_build_action(
     telemetry: dict[str, Any],
     dict_tool_args: bool = False,
     pending_images: list[Image.Image] | None = None,
+    pending_image_uuids: list[str] | None = None,
     active_regions: list[RegionBox] | tuple[RegionBox, ...] = (),
 ) -> ActionResult:
     cfg = sess.config
@@ -719,6 +721,7 @@ def commit_and_build_action(
                 if rollover_due:
                     sess.messages = [{"role": "system", "content": sess.sys_prompt}]
                     sess.images = []
+                    sess.image_uuids = []
                     sess.rollover_count += 1
                 sess.messages.append(
                     pending_user_msg
@@ -727,8 +730,12 @@ def commit_and_build_action(
                 )
                 if pending_images:
                     sess.images.extend(pending_images)
+                    if pending_image_uuids:
+                        sess.image_uuids.extend(pending_image_uuids)
                 elif pending_image is not None:
                     sess.images.append(pending_image)
+                    if pending_image_uuids:
+                        sess.image_uuids.extend(pending_image_uuids)
                 assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
                 if reasoning:
                     assistant_msg["reasoning_content"] = reasoning
@@ -811,6 +818,7 @@ def commit_and_build_action(
             if rollover_due:
                 sess.messages = [{"role": "system", "content": sess.sys_prompt}]
                 sess.images = []
+                sess.image_uuids = []
                 sess.rollover_count += 1
             sess.messages.append(
                 pending_user_msg
@@ -819,8 +827,12 @@ def commit_and_build_action(
             )
             if pending_images:
                 sess.images.extend(pending_images)
+                if pending_image_uuids:
+                    sess.image_uuids.extend(pending_image_uuids)
             elif pending_image is not None:
                 sess.images.append(pending_image)
+                if pending_image_uuids:
+                    sess.image_uuids.extend(pending_image_uuids)
             assistant_msg = {
                 "role": "assistant",
                 "content": "",

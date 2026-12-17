@@ -170,6 +170,14 @@ def main() -> None:
     parser.add_argument("--mamba-shared-prefix-checkpoint", action="store_true")
     parser.add_argument("--pframe-mode", choices=["off", "multiregion"], default="off")
     parser.add_argument("--lora-path", default="")
+    parser.add_argument("--cudagraph-mm-encoder", action="store_true")
+    parser.add_argument("--compile-mm-encoder", action="store_true")
+    parser.add_argument("--max-prefill-cudagraph-tokens", type=int, default=None)
+    parser.add_argument("--dflash-attn-backend", default=None)
+    parser.add_argument("--dflash-kv-dtype", default=None)
+    parser.add_argument("--use-replayssm", action="store_true")
+    parser.add_argument("--qk-norm-rope-fusion", action="store_true")
+    parser.add_argument("--mm-tensor-ipc", default=None)
     args = parser.parse_args()
 
     backend: SessionBackend
@@ -190,6 +198,14 @@ def main() -> None:
                 s1_entropy_threshold=args.s1_entropy_threshold,
                 pframe_mode=args.pframe_mode,
                 lora_path=args.lora_path,
+                cudagraph_mm_encoder=args.cudagraph_mm_encoder,
+                compile_mm_encoder=args.compile_mm_encoder,
+                max_prefill_cudagraph_capture_tokens=args.max_prefill_cudagraph_tokens,
+                dflash_attention_backend=args.dflash_attn_backend,
+                dflash_kv_cache_dtype=args.dflash_kv_dtype,
+                use_replayssm=args.use_replayssm,
+                enable_qk_norm_rope_fusion=args.qk_norm_rope_fusion,
+                mm_tensor_ipc=args.mm_tensor_ipc,
             )
         )
     else:

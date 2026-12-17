@@ -52,17 +52,97 @@ class EngineConfig:
     pframe_max_gop: int = 7
     lora_path: str = ""
     max_lora_rank: int = 32
+    use_mm_uuids: bool = True
+    disable_video_modality: bool = True
+    prefix_caching_hash_algo: str = "xxhash"
+    mm_tensor_ipc: str | None = None
+    cudagraph_mm_encoder: bool = False
+    encoder_cudagraph_token_budgets: tuple[int, ...] = (64, 128, 256, 512, 1024)
+    encoder_cudagraph_max_vision_items_per_batch: int = 8
+    compile_mm_encoder: bool = False
+    max_prefill_cudagraph_capture_tokens: int | None = None
+    enable_qk_norm_rope_fusion: bool = False
+    dflash_attention_backend: str | None = None
+    dflash_kv_cache_dtype: str | None = None
+    use_replayssm: bool = False
+    replayssm_buffer_len: int = 16
 
 
-def build_speculative_config(spec_mode: str, dflash_model: str) -> dict[str, Any] | None:
+def build_speculative_config(
+    spec_mode: str,
+    dflash_model: str,
+    *,
+    dflash_attention_backend: str | None = None,
+    dflash_kv_cache_dtype: str | None = None,
+) -> dict[str, Any] | None:
     mode = spec_mode.strip().lower()
     if mode == "dflash2":
-        return {"method": "dflash", "model": dflash_model, "num_speculative_tokens": 7}
+        cfg: dict[str, Any] = {"method": "dflash", "model": dflash_model, "num_speculative_tokens": 7}
+        if dflash_attention_backend:
+            cfg["attention_backend"] = dflash_attention_backend
+        if dflash_kv_cache_dtype:
+            cfg["kv_cache_dtype"] = dflash_kv_cache_dtype
+        return cfg
     if mode == "mtp":
         return {"method": "mtp", "num_speculative_tokens": 5}
     if mode in ("none", "off", ""):
         return None
     raise ValueError(f"Unknown spec_mode: {spec_mode!r}")
+
+
+def build_engine_kwargs(config: EngineConfig, supported: set[str]) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "model": config.model,
+        "max_model_len": config.max_model_len,
+        "kv_cache_dtype": config.kv_cache_dtype,
+        "gpu_memory_utilization": config.gpu_memory_utilization,
+        "max_num_seqs": config.max_num_seqs,
+        "max_num_batched_tokens": config.max_num_batched_tokens,
+        "enable_prefix_caching": True,
+    }
+    spec_cfg = build_speculative_config(
+        config.spec_mode,
+        config.dflash_model,
+        dflash_attention_backend=config.dflash_attention_backend,
+        dflash_kv_cache_dtype=config.dflash_kv_cache_dtype,
+    )
+    if spec_cfg is not None:
+        kwargs["speculative_config"] = spec_cfg
+    if config.prefix_match_unit is not None and "prefix_match_unit" in supported:
+        kwargs["prefix_match_unit"] = config.prefix_match_unit
+    if config.enable_mamba_shared_prefix_checkpoint and "enable_mamba_shared_prefix_checkpoint" in supported:
+        kwargs["enable_mamba_shared_prefix_checkpoint"] = True
+    if config.prefix_caching_hash_algo and "prefix_caching_hash_algo" in supported:
+        kwargs["prefix_caching_hash_algo"] = config.prefix_caching_hash_algo
+    if config.mm_tensor_ipc and "mm_tensor_ipc" in supported:
+        kwargs["mm_tensor_ipc"] = config.mm_tensor_ipc
+    if config.disable_video_modality and "limit_mm_per_prompt" in supported:
+        kwargs["limit_mm_per_prompt"] = {"video": 0}
+    if config.use_replayssm and "use_replayssm" in supported:
+        kwargs["use_replayssm"] = True
+        if "replayssm_buffer_len" in supported:
+            kwargs["replayssm_buffer_len"] = config.replayssm_buffer_len
+
+    comp_cfg: dict[str, Any] = {}
+    if config.cudagraph_mm_encoder:
+        comp_cfg["cudagraph_mm_encoder"] = True
+        if config.encoder_cudagraph_token_budgets:
+            comp_cfg["encoder_cudagraph_token_budgets"] = list(config.encoder_cudagraph_token_budgets)
+        comp_cfg["encoder_cudagraph_max_vision_items_per_batch"] = config.encoder_cudagraph_max_vision_items_per_batch
+    if config.compile_mm_encoder:
+        comp_cfg["compile_mm_encoder"] = True
+    if config.max_prefill_cudagraph_capture_tokens is not None:
+        comp_cfg["max_prefill_cudagraph_capture_tokens"] = config.max_prefill_cudagraph_capture_tokens
+    if config.enable_qk_norm_rope_fusion:
+        comp_cfg["pass_config"] = {"enable_qk_norm_rope_fusion": True}
+    if comp_cfg and "compilation_config" in supported:
+        kwargs["compilation_config"] = comp_cfg
+
+    if config.lora_path and "enable_lora" in supported:
+        kwargs["enable_lora"] = True
+        kwargs["max_lora_rank"] = config.max_lora_rank
+        kwargs["max_loras"] = 2
+    return kwargs
 
 
 def _extract_vllm_logprobs(vllm_logprobs: Any) -> list[dict[str, Any]]:
@@ -131,28 +211,10 @@ class InProcVLLMBackend:
         self._structured_cls = StructuredOutputsParams
 
         supported = {f.name for f in fields(AsyncEngineArgs)}
-        kwargs: dict[str, Any] = {
-            "model": self.config.model,
-            "max_model_len": self.config.max_model_len,
-            "kv_cache_dtype": self.config.kv_cache_dtype,
-            "gpu_memory_utilization": self.config.gpu_memory_utilization,
-            "max_num_seqs": self.config.max_num_seqs,
-            "max_num_batched_tokens": self.config.max_num_batched_tokens,
-            "enable_prefix_caching": True,
-        }
-        spec_cfg = build_speculative_config(self.config.spec_mode, self.config.dflash_model)
-        if spec_cfg is not None:
-            kwargs["speculative_config"] = spec_cfg
-        if self.config.prefix_match_unit is not None and "prefix_match_unit" in supported:
-            kwargs["prefix_match_unit"] = self.config.prefix_match_unit
-        if self.config.enable_mamba_shared_prefix_checkpoint and "enable_mamba_shared_prefix_checkpoint" in supported:
-            kwargs["enable_mamba_shared_prefix_checkpoint"] = True
+        kwargs = build_engine_kwargs(self.config, supported)
         if self.config.lora_path and "enable_lora" in supported:
             from vllm.lora.request import LoRARequest
 
-            kwargs["enable_lora"] = True
-            kwargs["max_lora_rank"] = self.config.max_lora_rank
-            kwargs["max_loras"] = 2
             self._lora_request = LoRARequest("pineapple_adapter", 1, self.config.lora_path)
 
         engine_args = AsyncEngineArgs(**kwargs)
@@ -344,8 +406,15 @@ class InProcVLLMBackend:
                 }
             base_history = [{"role": "system", "content": sess.sys_prompt}] if rollover_due else sess.messages
             base_images = [] if rollover_due else sess.images
+            base_uuids = [] if rollover_due else sess.image_uuids
+            step_uuids = [f"{session_id}_{frame_id}_{i}_{uuid.uuid4().hex[:6]}" for i in range(len(step_images))]
             request_messages = [*base_history, pending_user_msg]
             request_images = [*base_images, *step_images]
+            request_uuids = [*base_uuids, *step_uuids]
+
+        if cfg.stateless_single_frame:
+            step_uuids = [f"{session_id}_{frame_id}_{uuid.uuid4().hex[:6]}"]
+            request_uuids = step_uuids
 
         payload_messages = (
             [*request_messages, {"role": "assistant", "content": XML_TOOL_PREFILL}]
@@ -377,6 +446,8 @@ class InProcVLLMBackend:
             "prompt": prompt_str,
             "multi_modal_data": {"image": request_images},
         }
+        if self.config.use_mm_uuids and request_uuids:
+            prompt_input["multi_modal_uuids"] = {"image": request_uuids}
         req_id = f"{session_id}_{frame_id}_{uuid.uuid4().hex[:8]}"
         req_t0 = time.perf_counter()
         first_tok_at: float | None = None
@@ -452,6 +523,7 @@ class InProcVLLMBackend:
             pending_user_msg=pending_user_msg,
             pending_image=None,
             pending_images=(None if cfg.stateless_single_frame else step_images),
+            pending_image_uuids=(None if cfg.stateless_single_frame else step_uuids),
             active_regions=active_regions,
             content=content,
             reasoning=reasoning,

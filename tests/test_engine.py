@@ -9,7 +9,7 @@ from PIL import Image
 import websockets
 
 from pineapple.backend import SessionConfig
-from pineapple.engine import EngineConfig, InProcVLLMBackend, build_speculative_config
+from pineapple.engine import EngineConfig, InProcVLLMBackend, build_engine_kwargs, build_speculative_config
 from pineapple.protocol import (
     MSG_ACTION,
     MSG_INTERRUPT,
@@ -124,6 +124,38 @@ def test_speculative_config_modes() -> None:
     assert d == {"method": "dflash", "model": "incoai/Qwen3.8-27B-DFlash2", "num_speculative_tokens": 7}
     assert build_speculative_config("mtp", "x") == {"method": "mtp", "num_speculative_tokens": 5}
     assert build_speculative_config("none", "x") is None
+
+    supported = {
+        "model", "max_model_len", "kv_cache_dtype", "gpu_memory_utilization",
+        "max_num_seqs", "max_num_batched_tokens", "enable_prefix_caching",
+        "speculative_config", "prefix_match_unit", "enable_mamba_shared_prefix_checkpoint",
+        "prefix_caching_hash_algo", "mm_tensor_ipc", "limit_mm_per_prompt",
+        "use_replayssm", "replayssm_buffer_len", "compilation_config",
+    }
+    kw = build_engine_kwargs(
+        EngineConfig(
+            prefix_match_unit=64,
+            enable_mamba_shared_prefix_checkpoint=True,
+            cudagraph_mm_encoder=True,
+            compile_mm_encoder=True,
+            max_prefill_cudagraph_capture_tokens=2048,
+            enable_qk_norm_rope_fusion=True,
+            dflash_attention_backend="FLASH_ATTN",
+            dflash_kv_cache_dtype="auto",
+            use_replayssm=True,
+            mm_tensor_ipc="torch_shm",
+        ),
+        supported,
+    )
+    assert kw["limit_mm_per_prompt"] == {"video": 0}
+    assert kw["prefix_caching_hash_algo"] == "xxhash"
+    assert kw["mm_tensor_ipc"] == "torch_shm"
+    assert kw["use_replayssm"] is True and kw["replayssm_buffer_len"] == 16
+    assert kw["speculative_config"]["attention_backend"] == "FLASH_ATTN"
+    assert kw["speculative_config"]["kv_cache_dtype"] == "auto"
+    assert kw["compilation_config"]["cudagraph_mm_encoder"] is True
+    assert kw["compilation_config"]["max_prefill_cudagraph_capture_tokens"] == 2048
+    assert kw["compilation_config"]["pass_config"] == {"enable_qk_norm_rope_fusion": True}
 
 
 def test_inproc_zero_copy_compound_cached_tokens_and_rollover() -> None:
