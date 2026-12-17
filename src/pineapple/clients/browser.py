@@ -909,23 +909,29 @@ class CDPBrowser:
             wait_s = float(act.get("wait_s") or 0.15)
             await asyncio.sleep(min(max(wait_s, 0.1), 5.0))
         if kind != "wait":
+            post_input_ts = time.time()
+            self._min_capture_ts = post_input_ts
             if self.use_screencast and not self._loading_frame:
                 try:
                     res = await self.send(
                         "Runtime.evaluate",
                         {
-                            "expression": "new Promise(r => requestAnimationFrame(() => r(Date.now() / 1000.0)))",
+                            "expression": (
+                                "new Promise(r => requestAnimationFrame(() => {"
+                                "  const t1 = Date.now() / 1000.0;"
+                                "  requestAnimationFrame(() => r(t1));"
+                                "}))"
+                            ),
                             "awaitPromise": True,
                             "returnByValue": True,
                         },
-                        timeout=0.05,
+                        timeout=0.06,
                     )
-                    raf_ts = (res.get("result") or {}).get("value")
-                    self._min_capture_ts = float(raf_ts) if raf_ts is not None else time.time()
+                    raf1_ts = (res.get("result") or {}).get("value")
+                    if raf1_ts is not None and (self._frame_seq - self._min_capture_seq) >= 2:
+                        self._min_capture_ts = float(raf1_ts)
                 except Exception:
-                    self._min_capture_ts = time.time()
-            else:
-                self._min_capture_ts = time.time()
+                    pass
         if before_tabs:
             await self._attach_new_popup_if_any(before_tabs)
         for sub in act.get("extra_actions") or []:

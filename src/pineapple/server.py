@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 from typing import Any
 import uuid
 
@@ -171,6 +172,9 @@ def main() -> None:
     parser.add_argument("--reasoning-effort", choices=["low", "medium", "xhigh"], default=dflt.reasoning_effort)
     parser.add_argument("--spec-mode", choices=["dflash2", "mtp", "none"], default=dflt.spec_mode)
     parser.add_argument("--dflash-model", default=dflt.dflash_model)
+    parser.add_argument("--mtp-tokens", type=int, default=dflt.mtp_num_spec_tokens)
+    parser.add_argument("--engram-config", default=None, help="Optional JSON dict for vLLM EngramConfig (e.g. '{\"cpu_offload\":false}').")
+    parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--max-model-len", type=int, default=dflt.max_model_len)
     parser.add_argument("--gpu-memory-utilization", type=float, default=dflt.gpu_memory_utilization)
     parser.add_argument("--max-num-seqs", type=int, default=dflt.max_num_seqs)
@@ -212,6 +216,9 @@ def main() -> None:
                 max_num_seqs=args.max_num_seqs,
                 spec_mode=args.spec_mode,
                 dflash_model=args.dflash_model,
+                mtp_num_spec_tokens=args.mtp_tokens,
+                engram_config=(json.loads(args.engram_config) if args.engram_config else None),
+                trust_remote_code=args.trust_remote_code,
                 prefix_match_unit=args.prefix_match_unit,
                 enable_mamba_shared_prefix_checkpoint=args.mamba_shared_prefix_checkpoint,
                 reasoning_effort=args.reasoning_effort,

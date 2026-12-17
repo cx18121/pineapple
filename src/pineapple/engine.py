@@ -44,6 +44,9 @@ class EngineConfig:
     max_num_batched_tokens: int = 8192
     spec_mode: str = "dflash2"
     dflash_model: str = DEFAULT_DFLASH_MODEL
+    mtp_num_spec_tokens: int = 5
+    engram_config: dict[str, Any] | None = None
+    trust_remote_code: bool = False
     prefix_match_unit: int | None = None
     enable_mamba_shared_prefix_checkpoint: bool = False
     reasoning_effort: str = "low"
@@ -81,6 +84,7 @@ def build_speculative_config(
     *,
     dflash_attention_backend: str | None = None,
     dflash_kv_cache_dtype: str | None = None,
+    mtp_num_spec_tokens: int = 5,
 ) -> dict[str, Any] | None:
     mode = spec_mode.strip().lower()
     if mode == "dflash2":
@@ -91,7 +95,7 @@ def build_speculative_config(
             cfg["kv_cache_dtype"] = dflash_kv_cache_dtype
         return cfg
     if mode == "mtp":
-        return {"method": "mtp", "num_speculative_tokens": 5}
+        return {"method": "mtp", "num_speculative_tokens": int(mtp_num_spec_tokens)}
     if mode in ("none", "off", ""):
         return None
     raise ValueError(f"Unknown spec_mode: {spec_mode!r}")
@@ -112,9 +116,14 @@ def build_engine_kwargs(config: EngineConfig, supported: set[str]) -> dict[str, 
         config.dflash_model,
         dflash_attention_backend=config.dflash_attention_backend,
         dflash_kv_cache_dtype=config.dflash_kv_cache_dtype,
+        mtp_num_spec_tokens=config.mtp_num_spec_tokens,
     )
     if spec_cfg is not None:
         kwargs["speculative_config"] = spec_cfg
+    if config.engram_config is not None and "engram_config" in supported:
+        kwargs["engram_config"] = dict(config.engram_config)
+    if config.trust_remote_code and "trust_remote_code" in supported:
+        kwargs["trust_remote_code"] = True
     if config.prefix_match_unit is not None and "prefix_match_unit" in supported:
         kwargs["prefix_match_unit"] = config.prefix_match_unit
     if config.enable_mamba_shared_prefix_checkpoint and "enable_mamba_shared_prefix_checkpoint" in supported:
