@@ -402,10 +402,15 @@ class InProcVLLMBackend:
         step_stagnant = sess.state_tracker.is_stagnant(obs_grid)
         eff_repeat = effective_repeat_streak(sess, revisits, step_stagnant)
 
+        effective_rollover_limit = (
+            min(cfg.rollover_token_limit, max(2048, int(self.config.max_model_len * 0.80)))
+            if cfg.rollover_token_limit > 0
+            else 0
+        )
         rollover_due = (
             not cfg.stateless_single_frame
-            and cfg.rollover_token_limit > 0
-            and sess.last_prompt_tokens >= cfg.rollover_token_limit
+            and effective_rollover_limit > 0
+            and sess.last_prompt_tokens >= effective_rollover_limit
         )
         escalation_reason = select_escalation_reason(
             sess=sess,

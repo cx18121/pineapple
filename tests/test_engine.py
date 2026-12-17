@@ -445,3 +445,22 @@ def test_inproc_cancel_during_budget_forcing_preserves_state_tracker() -> None:
 
     asyncio.run(run())
 
+
+def test_inproc_rollover_clamps_below_max_model_len() -> None:
+    tok = _FakeTokenizer()
+    eng = _FakeAsyncLLM(prompt_tokens_per_img=14_000)
+    be = InProcVLLMBackend(
+        config=EngineConfig(model="nvidia/Qwen3.8-27B-NVFP4", max_model_len=32768),
+        engine=eng,
+        tokenizer=tok,
+    )
+
+    async def run() -> None:
+        be.open_session("cap", SessionConfig(width=1280, height=720, instruction="Play", action_format="tool"))
+        await be.step("cap", np.zeros((720, 1280, 3), dtype=np.uint8), 0)
+        await be.step("cap", np.full((720, 1280, 3), 120, dtype=np.uint8), 1)
+        await be.step("cap", np.full((720, 1280, 3), 240, dtype=np.uint8), 2)
+        assert be._sessions["cap"].rollover_count == 1
+
+    asyncio.run(run())
+
