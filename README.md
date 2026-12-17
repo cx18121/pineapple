@@ -1,6 +1,6 @@
 # Pineapple
 
-Pineapple is an open-weight streaming runtime for live browser and macOS computer use. It pairs a binary tile-delta WebSocket server with an embedded vLLM V1 engine and runs unmodified vision-language models such as `nvidia/Qwen3.8-27B-NVFP4` without fine-tuning.
+Pineapple is an open-weight streaming runtime for live browser and macOS computer use. It pairs a binary tile-delta WebSocket server with an embedded vLLM V1 engine and works out of the box with open-weight vision-language models such as `nvidia/Qwen3.8-27B-NVFP4`.
 
 ## How It Works
 
@@ -18,7 +18,7 @@ Pineapple is an open-weight streaming runtime for live browser and macOS compute
 
 ## Benchmarks
 
-Measured on one 96 GB RTX PRO 6000 Blackwell GPU (`g7e.2xlarge`, `us-east-1`) serving unmodified `nvidia/Qwen3.8-27B-NVFP4` with `incoai/Qwen3.8-27B-DFlash2`, driven from a Mac client over the public internet (`~30 ms` round-trip latency). Fine-grained `--prefix-match-unit 64` rows use the [`cx18121/vllm` `dflash-prefix-match-unit`](https://github.com/cx18121/vllm/tree/dflash-prefix-match-unit) fork patch, while the stock vLLM rows use unmodified upstream `vllm/vllm-openai`.
+Measured on one 96 GB RTX PRO 6000 Blackwell GPU (`g7e.2xlarge`, `us-east-1`) serving `nvidia/Qwen3.8-27B-NVFP4` with `incoai/Qwen3.8-27B-DFlash2`, driven from a Mac client over the public internet (`~30 ms` round-trip latency). Fine-grained `--prefix-match-unit 64` rows use the [`cx18121/vllm` `dflash-prefix-match-unit`](https://github.com/cx18121/vllm/tree/dflash-prefix-match-unit) fork patch, while the stock vLLM rows use upstream `vllm/vllm-openai`.
 
 | Task | Outcome | Wall Clock | Median TTFT | Notes |
 |---|---|---:|---:|---|
