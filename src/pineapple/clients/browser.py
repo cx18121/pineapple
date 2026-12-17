@@ -176,7 +176,9 @@ class CDPBrowser:
         self._settled_event.set()
         self._frames: deque[tuple[int, float, bytes]] = deque(maxlen=max(1, ring_size))
         self._frame_seq: int = 0
+        self._frame_ts: float = 0.0
         self._min_capture_seq: int = 0
+        self._min_capture_ts: float = 0.0
         self._frame_event = asyncio.Event()
         self._decoded_seq: int = -1
         self._decoded_rgb: np.ndarray | None = None
@@ -429,8 +431,11 @@ class CDPBrowser:
                 data_b64 = params.get("data")
                 if data_b64:
                     raw_img = base64.b64decode(data_b64)
+                    meta_ts = (params.get("metadata") or {}).get("timestamp")
+                    frame_ts = float(meta_ts) if meta_ts is not None else time.time()
                     self._frame_seq += 1
-                    self._frames.append((self._frame_seq, time.perf_counter(), raw_img))
+                    self._frame_ts = frame_ts
+                    self._frames.append((self._frame_seq, frame_ts, raw_img))
                     self._frame_event.set()
                 if session_id is not None:
                     self._next_id += 1
@@ -530,10 +535,10 @@ class CDPBrowser:
     ) -> tuple[np.ndarray, float]:
         t0 = time.perf_counter()
         if self.use_screencast:
-            if self._frame_seq <= self._min_capture_seq:
+            if self._frame_seq <= self._min_capture_seq or self._frame_ts < self._min_capture_ts:
                 self._frame_event.clear()
                 deadline = t0 + wait_fresh_s
-                while self._frame_seq <= self._min_capture_seq:
+                while self._frame_seq <= self._min_capture_seq or self._frame_ts < self._min_capture_ts:
                     rem = deadline - time.perf_counter()
                     if rem <= 0:
                         break
@@ -903,6 +908,24 @@ class CDPBrowser:
         elif kind == "wait":
             wait_s = float(act.get("wait_s") or 0.15)
             await asyncio.sleep(min(max(wait_s, 0.1), 5.0))
+        if kind != "wait":
+            if self.use_screencast and not self._loading_frame:
+                try:
+                    res = await self.send(
+                        "Runtime.evaluate",
+                        {
+                            "expression": "new Promise(r => requestAnimationFrame(() => r(Date.now() / 1000.0)))",
+                            "awaitPromise": True,
+                            "returnByValue": True,
+                        },
+                        timeout=0.05,
+                    )
+                    raf_ts = (res.get("result") or {}).get("value")
+                    self._min_capture_ts = float(raf_ts) if raf_ts is not None else time.time()
+                except Exception:
+                    self._min_capture_ts = time.time()
+            else:
+                self._min_capture_ts = time.time()
         if before_tabs:
             await self._attach_new_popup_if_any(before_tabs)
         for sub in act.get("extra_actions") or []:

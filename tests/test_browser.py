@@ -177,6 +177,55 @@ def test_capture_rgb_settles_css_popover_animation() -> None:
     asyncio.run(run())
 
 
+def test_capture_rgb_ignores_pre_click_frames_during_continuous_animation() -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(
+                b'<!doctype html><html><body style="margin:0;background:#1e40af">'
+                b'<div id="t" style="position:fixed;left:100px;top:100px;width:120px;height:120px;background:#ef4444"></div>'
+                b'<canvas id="ad" width="400" height="80" style="position:fixed;left:0;bottom:0"></canvas>'
+                b'<script>'
+                b'const ctx = document.getElementById("ad").getContext("2d"); let f = 0;'
+                b'function tick() { f++; ctx.fillStyle = f % 2 ? "#10b981" : "#f59e0b"; ctx.fillRect(0,0,400,80); requestAnimationFrame(tick); }'
+                b'requestAnimationFrame(tick);'
+                b'let pos = 0; const xs = [100, 700];'
+                b'document.getElementById("t").onmousedown = () => { pos = 1 - pos; document.getElementById("t").style.left = xs[pos] + "px"; };'
+                b'</script></body></html>'
+            )
+
+    port = _free_port()
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    async def run() -> None:
+        b = CDPBrowser(1280, 720, use_screencast=True)
+        await b.start()
+        try:
+            await b.navigate(f"http://127.0.0.1:{port}/")
+            await b.capture_rgb()
+            xs = [100, 700]
+            pos = 0
+            for _ in range(8):
+                cx = xs[pos] + 60
+                await b.execute_action({"action": "left_click", "x": cx, "y": 160})
+                rgb, _ = await b.capture_rgb(wait_fresh_s=0.12)
+                pos = 1 - pos
+                nx = xs[pos]
+                patch = rgb[110:210, nx + 10 : nx + 110]
+                assert float(patch[:, :, 0].mean()) > 180 and float(patch[:, :, 2].mean()) < 100
+        finally:
+            await b.close()
+            srv.shutdown()
+
+    asyncio.run(run())
+
+
 def test_browser_e2e_preemption_and_workflow_settle() -> None:
     html = (
         b'<!doctype html><html><body style="margin:0;background:#fff;width:100vw;height:100vh;">'
