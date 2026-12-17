@@ -360,6 +360,12 @@ def split_think_and_content(raw_text: str) -> tuple[str, str]:
     return "", raw_text.strip()
 
 
+def effective_repeat_streak(sess: _VLLMSession, revisits: int, step_stagnant: bool) -> int:
+    if sess.repeat_streak >= 2 and (step_stagnant or revisits >= 1):
+        return sess.repeat_streak
+    return 0
+
+
 def select_escalation_reason(
     sess: _VLLMSession,
     revisits: int,
@@ -368,6 +374,7 @@ def select_escalation_reason(
     entropy_threshold: float,
     dual_model: bool,
     rollover_due: bool,
+    repeat_streak: int | None = None,
 ) -> str:
     cfg = sess.config
     if cfg.stateless_single_frame:
@@ -376,8 +383,9 @@ def select_escalation_reason(
         return "context_rollover"
     if sess.pending_error:
         return "parse_recovery"
-    if sess.repeat_streak >= 2:
-        return f"action_repeat:{sess.repeat_streak}"
+    eff_repeat = sess.repeat_streak if repeat_streak is None else repeat_streak
+    if eff_repeat >= 2:
+        return f"action_repeat:{eff_repeat}"
     if revisits >= 2:
         return f"state_revisit:{revisits}"
     if sess.last_entropy >= entropy_threshold:
@@ -395,13 +403,15 @@ def build_stateful_prompt_text(
     revisits: int,
     compact: bool,
     rollover_summary: str = "",
+    repeat_streak: int | None = None,
 ) -> str:
     cfg = sess.config
+    eff_repeat = sess.repeat_streak if repeat_streak is None else repeat_streak
     if rollover_summary:
         prompt_text = f"{env_prefix}Task: {cfg.instruction}\n{rollover_summary}"
     elif sess.step_count == 0:
         prompt_text = f"{env_prefix}Task: {cfg.instruction}"
-    elif sess.repeat_streak >= 2:
+    elif eff_repeat >= 2:
         alt_hint = (
             " (for example open_app to switch/launch apps, or a different control)"
             if cfg.os_hint == "macos"
@@ -409,7 +419,7 @@ def build_stateful_prompt_text(
         )
         prompt_text = (
             f"{env_prefix}Action loop detected: you already ran {sess.last_action_summary} "
-            f"{sess.repeat_streak} times in a row without advancing the task. "
+            f"{eff_repeat} times in a row without advancing the task. "
             f"Do NOT repeat that action; pick a different strategy{alt_hint}."
         )
     elif revisits >= 2:
@@ -759,7 +769,9 @@ class VLLMBackend:
         sess = self._sessions[session_id]
         cfg = sess.config
         compact = cfg.action_format == "compact"
-        revisits, step_changed, obs_grid = sess.state_tracker.peek(canvas_rgb)
+        revisits, step_changed, obs_grid = sess.state_tracker.peek(canvas_rgb, env_state=env_state)
+        step_stagnant = sess.state_tracker.is_stagnant(obs_grid)
+        eff_repeat = effective_repeat_streak(sess, revisits, step_stagnant)
 
         rollover_due = (
             not cfg.stateless_single_frame
@@ -775,6 +787,7 @@ class VLLMBackend:
             entropy_threshold=self.s1_entropy_threshold,
             dual_model=self._dual_model,
             rollover_due=rollover_due,
+            repeat_streak=eff_repeat,
         )
 
         use_thinking = cfg.thinking or bool(escalation_reason)
@@ -818,7 +831,14 @@ class VLLMBackend:
             ]
         else:
             rollover_summary = build_rollover_summary(sess) if rollover_due else ""
-            prompt_text = build_stateful_prompt_text(sess, env_prefix, revisits, compact, rollover_summary)
+            prompt_text = build_stateful_prompt_text(
+                sess,
+                env_prefix,
+                revisits,
+                compact,
+                rollover_summary,
+                repeat_streak=eff_repeat,
+            )
             pending_user_msg = {
                 "role": "user",
                 "content": [
@@ -837,7 +857,7 @@ class VLLMBackend:
             if use_xml_jump
             else request_messages
         )
-        stuck_level = max(revisits, sess.repeat_streak)
+        stuck_level = max(revisits, eff_repeat)
         payload: dict[str, Any] = {
             "model": active_model,
             "messages": payload_messages,

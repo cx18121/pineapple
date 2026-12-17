@@ -51,3 +51,34 @@ def test_visual_state_tracker_peek_commit() -> None:
     assert rev_new == 0 and ch_new == 1.0
     tracker.commit(grid1, ch_new)
     assert len(tracker.history) == 2
+
+
+def test_visual_state_tracker_distinguishes_small_form_typing_and_env_state() -> None:
+    tracker = VisualStateTracker()
+    base = np.full((720, 1280, 3), 255, dtype=np.uint8)
+
+    # Initial empty form.
+    rev0, ch0, obs0 = tracker.peek(base, env_state="URL: /checkout-step-one.html | Focus: body")
+    assert rev0 == 0 and not tracker.is_stagnant(obs0)
+    tracker.commit(obs0, ch0)
+
+    # Identical frame + identical focus -> truly stagnant revisit.
+    rev_same, ch_same, obs_same = tracker.peek(base, env_state="URL: /checkout-step-one.html | Focus: body")
+    assert rev_same == 1 and tracker.is_stagnant(obs_same)
+    tracker.commit(obs_same, ch_same)
+
+    # Focus moves to First Name input (even before pixels change) -> not a revisit.
+    rev_focus, ch_focus, obs_focus = tracker.peek(base, env_state="URL: /checkout-step-one.html | Focus: input#first-name")
+    assert rev_focus == 0 and not tracker.is_stagnant(obs_focus)
+    tracker.commit(obs_focus, ch_focus)
+
+    # Small typed text (~20x12 dark pixels inside one 16x16 block) on same focus -> detected, not stagnant.
+    typed = base.copy()
+    typed[240:252, 480:500] = 20
+    rev_typed, ch_typed, obs_typed = tracker.peek(typed, env_state="URL: /checkout-step-one.html | Focus: input#first-name")
+    assert rev_typed == 0 and not tracker.is_stagnant(obs_typed)
+    tracker.commit(obs_typed, ch_typed)
+
+    # Toggle back to an earlier (frame, env) -> detected as revisit.
+    rev_loop, _, obs_loop = tracker.peek(base, env_state="URL: /checkout-step-one.html | Focus: input#first-name")
+    assert rev_loop == 1 and not tracker.is_stagnant(obs_loop)

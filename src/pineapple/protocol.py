@@ -194,9 +194,9 @@ def tile_luma_grid(rgb: np.ndarray, tile_size: int = 32) -> np.ndarray:
 class VisualStateTracker:
     def __init__(
         self,
-        tile_size: int = 32,
+        tile_size: int = 16,
         tile_delta_threshold: float = 6.0,
-        max_changed_frac: float = 0.004,
+        max_changed_frac: float = 0.002,
         max_peak_delta: float = 15.0,
         window: int = 16,
     ) -> None:
@@ -205,32 +205,44 @@ class VisualStateTracker:
         self.max_changed_frac = max_changed_frac
         self.max_peak_delta = max_peak_delta
         self.window = window
-        self.history: list[np.ndarray] = []
+        self.history: list[tuple[np.ndarray, str]] = []
         self.last_step_changed_frac: float = 1.0
 
-    def _same_state(self, a: np.ndarray, b: np.ndarray) -> bool:
-        if a.shape != b.shape:
+    @staticmethod
+    def _norm_env(env_state: str) -> str:
+        return " ".join(env_state.strip().split())
+
+    def _same_state(self, a: tuple[np.ndarray, str], b: tuple[np.ndarray, str]) -> bool:
+        grid_a, env_a = a
+        grid_b, env_b = b
+        if (env_a or env_b) and env_a != env_b:
             return False
-        diff = np.abs(a - b)
+        if grid_a.shape != grid_b.shape:
+            return False
+        diff = np.abs(grid_a - grid_b)
         changed_frac = float((diff >= self.tile_delta_threshold).mean())
         return changed_frac <= self.max_changed_frac and float(diff.max()) < self.max_peak_delta
 
-    def peek(self, rgb: np.ndarray) -> tuple[int, float, np.ndarray]:
+    def peek(self, rgb: np.ndarray, env_state: str = "") -> tuple[int, float, tuple[np.ndarray, str]]:
         grid = tile_luma_grid(rgb, tile_size=self.tile_size)
-        if self.history and self.history[-1].shape == grid.shape:
-            step_changed = float((np.abs(grid - self.history[-1]) >= self.tile_delta_threshold).mean())
+        obs = (grid, self._norm_env(env_state))
+        if self.history and self.history[-1][0].shape == grid.shape:
+            step_changed = float((np.abs(grid - self.history[-1][0]) >= self.tile_delta_threshold).mean())
         else:
             step_changed = 1.0
-        revisits = sum(1 for prev in self.history[-self.window:] if self._same_state(grid, prev))
-        return revisits, step_changed, grid
+        revisits = sum(1 for prev in self.history[-self.window:] if self._same_state(obs, prev))
+        return revisits, step_changed, obs
 
-    def commit(self, grid: np.ndarray, step_changed: float) -> None:
+    def is_stagnant(self, obs: tuple[np.ndarray, str]) -> bool:
+        return bool(self.history) and self._same_state(obs, self.history[-1])
+
+    def commit(self, obs: tuple[np.ndarray, str], step_changed: float) -> None:
         self.last_step_changed_frac = step_changed
-        self.history.append(grid)
+        self.history.append(obs)
 
-    def observe(self, rgb: np.ndarray) -> int:
-        revisits, step_changed, grid = self.peek(rgb)
-        self.commit(grid, step_changed)
+    def observe(self, rgb: np.ndarray, env_state: str = "") -> int:
+        revisits, step_changed, obs = self.peek(rgb, env_state=env_state)
+        self.commit(obs, step_changed)
         return revisits
 
 

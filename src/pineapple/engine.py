@@ -21,6 +21,7 @@ from pineapple.backend import (
     build_stateful_prompt_text,
     build_system_prompt,
     commit_and_build_action,
+    effective_repeat_streak,
     select_escalation_reason,
     split_think_and_content,
     token_entropy_stats,
@@ -244,7 +245,9 @@ class InProcVLLMBackend:
         sess = self._sessions[session_id]
         cfg = sess.config
         compact = cfg.action_format == "compact"
-        revisits, step_changed, obs_grid = sess.state_tracker.peek(canvas_rgb)
+        revisits, step_changed, obs_grid = sess.state_tracker.peek(canvas_rgb, env_state=env_state)
+        step_stagnant = sess.state_tracker.is_stagnant(obs_grid)
+        eff_repeat = effective_repeat_streak(sess, revisits, step_stagnant)
 
         rollover_due = (
             not cfg.stateless_single_frame
@@ -259,6 +262,7 @@ class InProcVLLMBackend:
             entropy_threshold=self.s1_entropy_threshold,
             dual_model=False,
             rollover_due=rollover_due,
+            repeat_streak=eff_repeat,
         )
         use_thinking = cfg.thinking or bool(escalation_reason)
         is_qwen = "qwen" in self.model.lower()
@@ -278,7 +282,14 @@ class InProcVLLMBackend:
             request_images = [pil_img]
         else:
             rollover_summary = build_rollover_summary(sess) if rollover_due else ""
-            prompt_text = build_stateful_prompt_text(sess, env_prefix, revisits, compact, rollover_summary)
+            prompt_text = build_stateful_prompt_text(
+                sess,
+                env_prefix,
+                revisits,
+                compact,
+                rollover_summary,
+                repeat_streak=eff_repeat,
+            )
             pending_user_msg = {
                 "role": "user",
                 "content": [{"type": "image"}, {"type": "text", "text": prompt_text}],
@@ -296,7 +307,7 @@ class InProcVLLMBackend:
         tools = None if compact else [build_computer_use_tool(cfg.os_hint)]
         prompt_str = self._render_prompt(payload_messages, tools, compact, use_thinking, use_xml_jump)
 
-        stuck_level = max(revisits, sess.repeat_streak)
+        stuck_level = max(revisits, eff_repeat)
         max_tokens = cfg.max_tokens_think if use_thinking else (32 if compact else cfg.max_tokens_act)
         stop = ["</function>"] if (use_xml_jump and cfg.stateless_single_frame) else None
         regex = COMPACT_ACTION_REGEX if (compact and not use_thinking) else None

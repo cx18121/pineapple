@@ -11,9 +11,13 @@ import websockets
 from pineapple.backend import (
     SessionConfig,
     VLLMBackend,
+    _VLLMSession,
     build_computer_use_tool,
+    build_stateful_prompt_text,
+    effective_repeat_streak,
     parse_action_args,
     parse_compact_action,
+    select_escalation_reason,
 )
 from pineapple.protocol import (
     MSG_ACTION,
@@ -48,6 +52,58 @@ def test_tool_schema_and_action_parsing() -> None:
 
     quoted_key = parse_compact_action('key("ArrowDown")', 1280, 720, 5)
     assert quoted_key is not None and quoted_key.action == "key" and quoted_key.key == "ArrowDown"
+
+
+def test_action_repeat_escalates_only_when_stagnant_or_looping() -> None:
+    sess = _VLLMSession(
+        config=SessionConfig(width=1280, height=720, instruction="Open filter and click row"),
+        sys_prompt="sys",
+        step_count=3,
+        repeat_streak=2,
+        last_action_summary="left_click(374,651)",
+    )
+
+    # Action #2 opened a new popover or navigated to a new page (not stagnant, revisits=0) -> no false loop.
+    eff_prog = effective_repeat_streak(sess, revisits=0, step_stagnant=False)
+    assert eff_prog == 0
+    assert (
+        select_escalation_reason(
+            sess=sess,
+            revisits=0,
+            step_changed=0.05,
+            force_thinking=False,
+            entropy_threshold=0.85,
+            dual_model=False,
+            rollover_due=False,
+            repeat_streak=eff_prog,
+        )
+        == ""
+    )
+    prompt_prog = build_stateful_prompt_text(sess, "", revisits=0, compact=False, repeat_streak=eff_prog)
+    assert "Action loop detected" not in prompt_prog
+
+    # Stagnant screen -> true action_repeat escalation.
+    eff_stuck = effective_repeat_streak(sess, revisits=0, step_stagnant=True)
+    assert eff_stuck == 2
+    assert (
+        select_escalation_reason(
+            sess=sess,
+            revisits=0,
+            step_changed=0.0,
+            force_thinking=False,
+            entropy_threshold=0.85,
+            dual_model=False,
+            rollover_due=False,
+            repeat_streak=eff_stuck,
+        )
+        == "action_repeat:2"
+    )
+    prompt_stuck = build_stateful_prompt_text(sess, "", revisits=0, compact=False, repeat_streak=eff_stuck)
+    assert "Action loop detected" in prompt_stuck
+
+    # Toggle back to earlier state (revisits=1) even with visual diff -> still caught as loop.
+    eff_toggle = effective_repeat_streak(sess, revisits=1, step_stagnant=False)
+    assert eff_toggle == 2
 
 
 def test_vllm_backend_compound_and_constant_prefix() -> None:

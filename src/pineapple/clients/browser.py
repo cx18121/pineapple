@@ -523,7 +523,11 @@ class CDPBrowser:
         self._decoded_rgb = rgb
         return rgb, seq
 
-    async def capture_rgb(self, wait_fresh_s: float = 0.08) -> tuple[np.ndarray, float]:
+    async def capture_rgb(
+        self,
+        wait_fresh_s: float = 0.08,
+        settle_anim_s: float = 0.0,
+    ) -> tuple[np.ndarray, float]:
         t0 = time.perf_counter()
         if self.use_screencast:
             if self._frame_seq <= self._min_capture_seq:
@@ -538,6 +542,34 @@ class CDPBrowser:
                     except asyncio.TimeoutError:
                         break
                     self._frame_event.clear()
+            if settle_anim_s > 0.0 and self._frames:
+                settle_deadline = time.perf_counter() + settle_anim_s
+                last_seq = self._frames[-1][0]
+                last_bytes = self._frames[-1][2]
+                saw_change = False
+                stable_frames = 0
+                while True:
+                    rem = settle_deadline - time.perf_counter()
+                    if rem <= 0:
+                        break
+                    self._frame_event.clear()
+                    if self._frames[-1][0] == last_seq:
+                        try:
+                            await asyncio.wait_for(self._frame_event.wait(), timeout=min(0.045, rem))
+                        except asyncio.TimeoutError:
+                            break
+                    cur_seq, _, cur_bytes = self._frames[-1]
+                    if cur_seq == last_seq:
+                        break
+                    last_seq = cur_seq
+                    if cur_bytes != last_bytes:
+                        saw_change = True
+                        stable_frames = 0
+                        last_bytes = cur_bytes
+                    elif saw_change:
+                        stable_frames += 1
+                        if stable_frames >= 2:
+                            break
             if self._frames:
                 seq, _, raw_bytes = self._frames[-1]
                 if seq == self._decoded_seq and self._decoded_rgb is not None:
@@ -919,7 +951,8 @@ async def run_stream_benchmark(
                         if state_now and state_now.get("done"):
                             break
 
-                rgb, cap_ms = await browser.capture_rgb()
+                settle_anim = 0.0 if (args.task == "moving_target" or args.stateless or step_idx == 0) else 0.18
+                rgb, cap_ms = await browser.capture_rgb(settle_anim_s=settle_anim)
                 cap_ms_list.append(cap_ms)
                 env_text = ""
                 if args.task != "moving_target" and not args.stateless:

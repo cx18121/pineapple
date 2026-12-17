@@ -139,6 +139,44 @@ def test_stalled_navigation_reports_loading_without_blocking() -> None:
     asyncio.run(run())
 
 
+def test_capture_rgb_settles_css_popover_animation() -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(
+                b'<!doctype html><html><body style="margin:0;background:#fff">'
+                b'<button id="btn" style="width:120px;height:40px">Open</button>'
+                b'<div id="pop" style="width:300px;height:300px;background:#dc2626;opacity:0;transition:opacity 110ms linear"></div>'
+                b'<script>document.getElementById("btn").onclick = () => { requestAnimationFrame(() => { document.getElementById("pop").style.opacity = "1"; }); };</script>'
+                b'</body></html>'
+            )
+
+    port = _free_port()
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    async def run() -> None:
+        b = CDPBrowser(1280, 720, use_screencast=True)
+        await b.start()
+        try:
+            await b.navigate(f"http://127.0.0.1:{port}/")
+            await b.capture_rgb()
+            await b.execute_action({"action": "left_click", "x": 60, "y": 20})
+            rgb, _ = await b.capture_rgb(settle_anim_s=0.22)
+            patch = rgb[80:280, 20:220]
+            assert float(patch[:, :, 0].mean()) > 180 and float(patch[:, :, 1].mean()) < 90
+        finally:
+            await b.close()
+            srv.shutdown()
+
+    asyncio.run(run())
+
+
 def test_browser_e2e_preemption_and_workflow_settle() -> None:
     html = (
         b'<!doctype html><html><body style="margin:0;background:#fff;width:100vw;height:100vh;">'
