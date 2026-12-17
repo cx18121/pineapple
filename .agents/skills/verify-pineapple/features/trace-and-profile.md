@@ -21,7 +21,7 @@ Trajectory analyzer (`benchmarks/capture.py`) pulls real desktop trajectories an
 
 Preconditions:
 
-- Working directory is `/Users/charliexue/Projects/personal/pineapple` with `uv sync` complete.
+- Working directory is the Pineapple repository root with `uv sync` complete.
 - At least one local trajectory directory exists under `traces/` (for example `traces/chrome-2-e31830af` or `traces/libreoffice-calc-23-51e8017a`). If absent, pull one first with `uv run python benchmarks/capture.py --pull chrome-2-e31830af`.
 
 - **Analyze a local trajectory.** Run `uv run python benchmarks/capture.py --analyze traces/chrome-2-e31830af > "artifacts/verify-$RUN_ID/trace_stats.json"`. Exit code is `0`, and `trace_stats.json` parses as a non-empty JSON array whose `[0]` element contains `frames`, `resolution`, `dirty_p50`, `dirty_p90`, `dirty_mean`, and `by_prev_action`.

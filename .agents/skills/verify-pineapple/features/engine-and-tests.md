@@ -19,7 +19,7 @@ In-process engine (`src/pineapple/engine.py`, `pineapple serve --backend vllm-in
 
 Preconditions:
 
-- Working directory is `/Users/charliexue/Projects/personal/pineapple` with `uv sync` complete.
+- Working directory is the Pineapple repository root with `uv sync` complete.
 - Live `--backend vllm-inproc` additionally requires a Linux CUDA GPU host with vLLM V1 (`0.35+`) installed.
 
 - **Run deterministic `$0` test suite.** Execute `control-pineapple run-tests --run-id "$RUN_ID"`. Exit code is `0`, `artifacts/verify-$RUN_ID/pytest.txt` records all tests passed (including `tests/test_engine.py`, `tests/test_backend.py`, `tests/test_browser.py`, and `tests/test_protocol.py`).

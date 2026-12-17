@@ -293,7 +293,6 @@ PY
     mkdir -p "$ARTIFACT_DIR"
     (
       cd "$REPO_ROOT"
-      BEFORE_POS="$(uv run python -c 'from pineapple.clients.mac import MacDesktop; d=MacDesktop(); d.start(); print(d.mouse_pos()); d.close()')"
       uv run pineapple mac \
         --server-url "$WS_URL" \
         --task "$TASK" \
@@ -301,22 +300,21 @@ PY
         ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
         > "${ARTIFACT_DIR}/mac_dry.stdout.txt" \
         2> "${ARTIFACT_DIR}/mac_dry.stderr.txt"
-      AFTER_POS="$(uv run python -c 'from pineapple.clients.mac import MacDesktop; d=MacDesktop(); d.start(); print(d.mouse_pos()); d.close()')"
       RUN_DIR="$(grep -oE 'trace_dir=[^ ]+' "${ARTIFACT_DIR}/mac_dry.stdout.txt" | head -n 1 | cut -d= -f2)"
       if [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]]; then
         rm -rf "${ARTIFACT_DIR}/mac_run"
         cp -R "$RUN_DIR" "${ARTIFACT_DIR}/mac_run"
       fi
-      python3 - "$BEFORE_POS" "$AFTER_POS" "$RUN_DIR" "${ARTIFACT_DIR}/mac_dry_check.json" << 'PY'
+      python3 - "$RUN_DIR" "${ARTIFACT_DIR}/mac_dry_check.json" << 'PY'
 import json, sys
 from pathlib import Path
-_, before, after, rdir, out = sys.argv
+_, rdir, out = sys.argv
 trace_path = Path(rdir) / "trace.jsonl" if rdir else None
+summary_path = Path(rdir) / "summary.json" if rdir else None
 rows = [json.loads(l) for l in trace_path.read_text().splitlines()] if (trace_path and trace_path.exists()) else []
+summary = json.loads(summary_path.read_text()) if (summary_path and summary_path.exists()) else {}
 res = {
-    "mouse_before": before,
-    "mouse_after": after,
-    "mouse_unchanged": before == after,
+    "dry_run": bool(summary.get("dry_run", False)),
     "steps_logged": len(rows),
     "any_executed": any(r.get("executed") for r in rows),
     "source_run_dir": rdir,

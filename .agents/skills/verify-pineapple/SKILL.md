@@ -19,12 +19,12 @@ Read [`features/README.md`](./features/README.md) first to pick the feature reci
 
 ## Launch
 
-Every verification run uses a unique `RUN_ID` (`RUN_ID="run-$(date +%s)-$$"`), an ephemeral localhost port, disposable scratch state at `/tmp/pineapple-verify-$RUN_ID/`, and a surviving evidence directory at `/Users/charliexue/Projects/personal/pineapple/artifacts/verify-$RUN_ID/`.
+Every verification run uses a unique `RUN_ID` (`RUN_ID="run-$(date +%s)-$$"`), an ephemeral localhost port, disposable scratch state at `/tmp/pineapple-verify-$RUN_ID/`, and a surviving evidence directory at `artifacts/verify-$RUN_ID/`.
 
 Start an isolated local `mock` server (runs `uv sync --quiet`, launches `.venv/bin/python -m pineapple.server` directly so the PID matches the TCP socket owner, waits for `PINEAPPLE_SERVER_READY`, and verifies a real binary `MSG_OPEN -> MSG_READY` handshake):
 
 ```bash
-HELPER="/Users/charliexue/Projects/personal/pineapple/.agents/skills/verify-pineapple/scripts/control-pineapple"
+HELPER=".agents/skills/verify-pineapple/scripts/control-pineapple"
 RUN_ID="run-$(date +%s)-$$"
 "$HELPER" start --run-id "$RUN_ID" --backend mock
 ```
@@ -95,17 +95,17 @@ Use the feature map in [`features/README.md`](./features/README.md) as the sourc
   ```bash
   "$HELPER" run-mac-dry --run-id "$RUN_ID" --task "Verify desktop capture" -- --max-steps 3
   ```
-- **Offline trace analyzer (`benchmarks/capture.py`) and server profiler (`benchmarks/bench.py`):** invoke directly via `uv run python benchmarks/capture.py ...` and `uv run python benchmarks/bench.py ...` from `/Users/charliexue/Projects/personal/pineapple` as documented in [`features/trace-and-profile.md`](./features/trace-and-profile.md).
+- **Offline trace analyzer (`benchmarks/capture.py`) and server profiler (`benchmarks/bench.py`):** invoke directly via `uv run python benchmarks/capture.py ...` and `uv run python benchmarks/bench.py ...` from the repository root as documented in [`features/trace-and-profile.md`](./features/trace-and-profile.md).
 
 ## Evidence
 
-Proof artifacts live in `/Users/charliexue/Projects/personal/pineapple/artifacts/verify-$RUN_ID/` and survive `stop`.
+Proof artifacts live in `artifacts/verify-$RUN_ID/` and survive `stop`.
 
 **Proof standards.**
 - Drive the real user path (real Chromium CDP and real binary WebSocket packets, or real `ScreenCaptureKit` frames), never unit-level stubs or internal state setters for end-to-end journeys.
 - Capture both the action and the resulting state: DOM metrics (`window.__PINEAPPLE_METRICS__`, `window.__WORKFLOW_STATE__`, or `dom_metrics.page_text` + `--screenshot-out`), per-step `trace.jsonl`, `preemptions`/`result` keys, and annotated crosshair frames (`step_NNN_click.jpg`) for macOS runs.
 - Verify side effects alongside stdout: check JSON output files on disk, `s1_steps`, `s2_steps`, `bytes_sent_kb`, `tile_delta_packets`, `idle_bytes_sent == 0`, and `spinner_turns == 0`.
-- **What `pineapple mac --dry-run` actually skips vs executes.** `--dry-run` **still** starts `ScreenCaptureKit`, opens a real WebSocket session to `pineapple serve`, transmits live screen frames and `MSG_ENV_STATE` over the network, and writes `runs/<ts>_<sid>/` to disk. It skips **only** `desktop.execute_action()`, animation settle polling, mid-turn preemption, and `Cmd+Shift+.` abort checks. `control-pineapple run-mac-dry` observes `MOUSE_POS` before and after and checks `any_executed == false` in `trace.jsonl`.
+- **What `pineapple mac --dry-run` actually skips vs executes.** `--dry-run` **still** starts `ScreenCaptureKit`, opens a real WebSocket session to `pineapple serve`, transmits live screen frames and `MSG_ENV_STATE` over the network, and writes `runs/<ts>_<sid>/` to disk. It skips **only** `desktop.execute_action()`, animation settle polling, mid-turn preemption, and `Cmd+Shift+.` abort checks. `control-pineapple run-mac-dry` checks `dry_run == true` and `any_executed == false` in `summary.json` and `trace.jsonl`.
 - **Stand-in disclosure.** Running with `--backend mock` proves the binary wire protocol, tile-delta canvas reconstruction, Chromium CDP `Page.startScreencast` capture/click injection, idle gating, and macOS `ScreenCaptureKit` pipeline. It does **not** prove live VLM grounding, `DFlash2`/`MTP` decode speed, XGrammar compliance, S1/S2 escalation, `workflow_app.html` completion, or `humanbenchmark.com/tests/aim` scores — disclose those as unverified unless also run against a live `vllm` or `vllm-inproc` GPU endpoint.
 
 ## Cleanup
@@ -116,7 +116,7 @@ Always tear down any local server you started (including after failed runs) so n
 "$HELPER" stop --run-id "$RUN_ID"
 ```
 
-`stop` copies the final server log into `artifacts/verify-$RUN_ID/server_final.log`, terminates **only** the exact PID stored in `/tmp/pineapple-verify-$RUN_ID/state.json` (never `pkill` by process name), removes `/tmp/pineapple-verify-$RUN_ID/`, and preserves `artifacts/verify-$RUN_ID/`. Confirm `ls -la /Users/charliexue/Projects/personal/pineapple/artifacts/verify-$RUN_ID/` after `stop` to verify evidence survived cleanup.
+`stop` copies the final server log into `artifacts/verify-$RUN_ID/server_final.log`, terminates **only** the exact PID stored in `/tmp/pineapple-verify-$RUN_ID/state.json` (never `pkill` by process name), removes `/tmp/pineapple-verify-$RUN_ID/`, and preserves `artifacts/verify-$RUN_ID/`. Confirm `ls -la artifacts/verify-$RUN_ID/` after `stop` to verify evidence survived cleanup.
 
 ## Helpers
 

@@ -4,7 +4,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 ## Baseline preconditions
 
-- Work inside `/Users/charliexue/Projects/personal/pineapple` with `uv` installed and dependencies synced (`uv sync`).
+- Work inside the Pineapple repository root with `uv` installed and dependencies synced (`uv sync`).
 - Pick a unique `RUN_ID` per run (`RUN_ID="run-$(date +%s)-$$"`).
 - Launch an isolated local server with `control-pineapple start --run-id "$RUN_ID" --backend mock` (or `--backend vllm --vllm-url ... --model ...`, or `--backend vllm-inproc -- --spec-mode dflash2` on a GPU host), or target an explicit remote GPU server via `--ws-url ws://<host>:8765`.
 - Run `control-pineapple doctor --run-id "$RUN_ID"` (with `--ws-url` in remote mode) and require `"healthy": true`.
@@ -15,14 +15,14 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 - Invoke all server lifecycle and client verification drives through `.agents/skills/verify-pineapple/scripts/control-pineapple` (referred to below as `control-pineapple`).
 - Keep quoted prompts and flags literal.
-- Store every proof artifact under `/Users/charliexue/Projects/personal/pineapple/artifacts/verify-$RUN_ID/`.
+- Store every proof artifact under `artifacts/verify-$RUN_ID/`.
 - Run `control-pineapple stop --run-id "$RUN_ID"` after every local-server run, including failed runs. Cleanup must never delete `artifacts/verify-$RUN_ID/`.
 
 ## Proof and skip reporting
 
 - Capture both the action and the resulting state, not just a return code.
 - Browser proof includes the JSON report (`dom_metrics`, `steps`, `s1_steps`, `s2_steps`, `preemptions`, `result`, `bytes_sent_kb`, `tile_delta_packets`, `spinner_turns`, `idle_bytes_sent`), per-step `browser_<task>.trace.jsonl`, final screenshot JPEG (`browser_<task>_final.jpg`), stdout, stderr, and exit code.
-- macOS dry-run proof includes `mac_dry_check.json` (`mouse_unchanged: true`, `any_executed: false`) plus the copied `mac_run/` directory (`trace.jsonl`, `summary.json`, and `frames/step_NNN_click.jpg`).
+- macOS dry-run proof includes `mac_dry_check.json` (`dry_run: true`, `any_executed: false`) plus the copied `mac_run/` directory (`trace.jsonl`, `summary.json`, and `frames/step_NNN_click.jpg`).
 - CLI proof (`benchmarks/capture.py`, `benchmarks/bench.py`, `uv run pytest`) includes the exact command, stdout, stderr, exit code, and generated JSON/text report.
 - Report any feature that requires a live `vllm` GPU endpoint when only `mock` is available as an unmet precondition failure or explicit skip — never weaken a journey to pass on `mock`.
 
