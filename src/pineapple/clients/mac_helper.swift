@@ -315,7 +315,7 @@ func postText(_ text: String, replace: Bool = false) {
         usleep(20_000)
     }
     guard !text.isEmpty else { return }
-    let needsPaste = text.count >= 2 || text.contains("\n") || !text.allSatisfy({ $0.isASCII })
+    let needsPaste = text.count >= 80 || text.contains("\n") || !text.allSatisfy({ $0.isASCII })
     if needsPaste {
         postTextViaClipboard(text)
     } else {
@@ -347,6 +347,18 @@ func postKeyCombo(_ combo: String) {
     postKey(code, flags: flags)
 }
 
+func waitUntilFrontmost(_ targets: [String], timeoutMs: Int = 600) {
+    let steps = max(1, timeoutMs / 20)
+    for _ in 0..<steps {
+        let front = (NSWorkspace.shared.frontmostApplication?.localizedName ?? "").lowercased()
+        if !front.isEmpty && targets.contains(where: { front == $0 || front.contains($0) || $0.contains(front) }) {
+            usleep(60_000)
+            return
+        }
+        usleep(20_000)
+    }
+}
+
 func openOrFocusApp(_ rawName: String) -> Bool {
     let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return false }
@@ -362,6 +374,7 @@ func openOrFocusApp(_ rawName: String) -> Bool {
             try? p.run()
             p.waitUntilExit()
             app.activate()
+            waitUntilFrontmost(targets)
             return true
         }
     }
@@ -373,6 +386,7 @@ func openOrFocusApp(_ rawName: String) -> Bool {
         try? p.run()
         p.waitUntilExit()
         if p.terminationStatus == 0 {
+            waitUntilFrontmost(targets)
             return true
         }
     }

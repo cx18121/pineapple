@@ -156,6 +156,12 @@ def test_token_entropy_ignores_coordinate_digits_and_quoted_text() -> None:
     h_verb, _ = token_entropy_stats([{"token": "click", "top_logprobs": hi}, {"token": "(500,300)", "top_logprobs": lo}])
     assert h_verb > 0.90
 
+    from pineapple.backend import split_think_and_content
+    r_trunc, c_trunc = split_think_and_content("Looking at the screen, I should click...", expect_think=True)
+    assert r_trunc.startswith("Looking at") and c_trunc == ""
+    r_ok, c_ok = split_think_and_content("<think>Plan</think>\nclick(500,300)", expect_think=True)
+    assert r_ok == "Plan" and c_ok == "click(500,300)"
+
 
 def test_action_repeat_escalates_only_when_stagnant_or_looping() -> None:
     sess = _VLLMSession(

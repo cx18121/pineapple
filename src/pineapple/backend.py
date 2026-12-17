@@ -105,7 +105,12 @@ FLOAT_ROUND_SPEC = {
 def build_system_prompt(action_format: str, os_hint: str, pframe_mode: str = "off") -> str:
     env_label = "macOS desktop" if os_hint == "macos" else "web browser viewport"
     mac_rule = (
-        "\n4. On macOS, use action='open_app' with app='<AppName>' to focus or launch apps directly instead of cmd+tab or menu icons, and always use Cmd (never Ctrl/Alt) for macOS shortcuts (Cmd+L URL bar, Cmd+T new tab, Cmd+N new note)."
+        (
+            '\n4. On macOS, use app("AppName") to focus or launch apps directly instead of cmd+tab or menu icons, '
+            "and always use Cmd (never Ctrl/Alt) for macOS shortcuts (cmd+l URL bar, cmd+t new tab, cmd+n new note)."
+            if action_format == "compact"
+            else "\n4. On macOS, use action='open_app' with app='<AppName>' to focus or launch apps directly instead of cmd+tab or menu icons, and always use Cmd (never Ctrl/Alt) for macOS shortcuts (Cmd+L URL bar, Cmd+T new tab, Cmd+N new note)."
+        )
         if os_hint == "macos"
         else ""
     )
@@ -157,7 +162,7 @@ class SessionConfig:
     os_hint: str = "browser"
     rollover_token_limit: int = 48_000
     max_tokens_act: int = 192
-    max_tokens_think: int = 512
+    max_tokens_think: int = 1024
 
 
 @dataclass(frozen=True)
@@ -611,11 +616,15 @@ def build_rollover_summary(sess: _VLLMSession) -> str:
     return " ".join(bits)
 
 
-def split_think_and_content(raw_text: str) -> tuple[str, str]:
+def split_think_and_content(raw_text: str, *, expect_think: bool = False) -> tuple[str, str]:
     if "</think>" in raw_text:
         head, tail = raw_text.split("</think>", 1)
         head = head.split("<think>", 1)[-1]
         return head.strip(), tail.strip()
+    if "<think>" in raw_text:
+        return raw_text.split("<think>", 1)[-1].strip(), ""
+    if expect_think:
+        return raw_text.strip(), ""
     return "", raw_text.strip()
 
 

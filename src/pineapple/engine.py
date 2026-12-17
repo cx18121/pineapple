@@ -547,7 +547,7 @@ class InProcVLLMBackend:
         if use_xml_jump:
             reasoning, content = "", raw_text.strip()
         elif use_thinking:
-            reasoning, content = split_think_and_content(raw_text)
+            reasoning, content = split_think_and_content(raw_text, expect_think=True)
         else:
             reasoning, content = split_think_and_content(raw_text)
 
