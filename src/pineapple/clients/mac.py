@@ -181,6 +181,8 @@ class MacDesktop:
         hdr = self._read_exact(FRAME_HDR.size)
         w, h, seq, byte_len = FRAME_HDR.unpack(hdr)
         raw = self._read_exact(byte_len)
+        if w <= 0 or h <= 0 or byte_len <= 0:
+            raise RuntimeError("macOS ScreenCaptureKit returned an empty frame (display asleep or locked)")
         bgra = np.frombuffer(raw, dtype=np.uint8).reshape(h, w, 4)
         rgb = np.ascontiguousarray(bgra[:, :, 2::-1])
         return rgb, seq, (time.perf_counter() - t0) * 1000.0
@@ -202,6 +204,12 @@ class MacDesktop:
             moved_to = (lx, ly)
         elif kind == "double_click":
             self._write_cmd(f"DOUBLE_CLICK {lx} {ly}")
+            self._read_line()
+            moved_to = (lx, ly)
+        elif kind == "triple_click":
+            self._write_cmd(f"DOUBLE_CLICK {lx} {ly}")
+            self._read_line()
+            self._write_cmd(f"CLICK {lx} {ly}")
             self._read_line()
             moved_to = (lx, ly)
         elif kind == "right_click":
@@ -252,6 +260,9 @@ class MacDesktop:
             self._write_cmd(f"SCROLL {lx} {ly} {dy}")
             self._read_line()
             moved_to = (lx, ly)
+        elif kind == "wait":
+            wait_s = float(act.get("wait_s") or 0.2)
+            time.sleep(min(max(wait_s, 0.1), 5.0))
         prev_kind = kind
         for sub in act.get("extra_actions") or []:
             time.sleep(0.22 if prev_kind in ("open_app", "key") else 0.08)

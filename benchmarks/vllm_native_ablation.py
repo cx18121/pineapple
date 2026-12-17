@@ -24,13 +24,13 @@ ARMS: dict[str, dict[str, Any]] = {
     "1_uuids_xxhash_shm": {
         "use_mm_uuids": True,
         "disable_video_modality": True,
-        "prefix_caching_hash_algo": "xxhash",
+        "prefix_caching_hash_algo": "sha256",
         "mm_tensor_ipc": "torch_shm",
     },
     "2_encoder_cg_prefill2k": {
         "use_mm_uuids": True,
         "disable_video_modality": True,
-        "prefix_caching_hash_algo": "xxhash",
+        "prefix_caching_hash_algo": "sha256",
         "mm_tensor_ipc": "torch_shm",
         "cudagraph_mm_encoder": True,
         "max_prefill_cudagraph_capture_tokens": 2048,
@@ -38,7 +38,7 @@ ARMS: dict[str, dict[str, Any]] = {
     "3_dflash_fa2": {
         "use_mm_uuids": True,
         "disable_video_modality": True,
-        "prefix_caching_hash_algo": "xxhash",
+        "prefix_caching_hash_algo": "sha256",
         "mm_tensor_ipc": "torch_shm",
         "dflash_attention_backend": "FLASH_ATTN",
         "dflash_kv_cache_dtype": "auto",
@@ -46,7 +46,7 @@ ARMS: dict[str, dict[str, Any]] = {
     "4_replayssm": {
         "use_mm_uuids": True,
         "disable_video_modality": True,
-        "prefix_caching_hash_algo": "xxhash",
+        "prefix_caching_hash_algo": "sha256",
         "mm_tensor_ipc": "torch_shm",
         "use_replayssm": True,
         "replayssm_buffer_len": 16,
@@ -54,7 +54,7 @@ ARMS: dict[str, dict[str, Any]] = {
     "5_all_combined": {
         "use_mm_uuids": True,
         "disable_video_modality": True,
-        "prefix_caching_hash_algo": "xxhash",
+        "prefix_caching_hash_algo": "sha256",
         "mm_tensor_ipc": "torch_shm",
         "cudagraph_mm_encoder": True,
         "max_prefill_cudagraph_capture_tokens": 2048,
@@ -63,6 +63,21 @@ ARMS: dict[str, dict[str, Any]] = {
         "use_replayssm": True,
         "replayssm_buffer_len": 16,
         "enable_qk_norm_rope_fusion": True,
+    },
+    "6_winning_defaults": {
+        "use_mm_uuids": True,
+        "disable_video_modality": True,
+        "prefix_caching_hash_algo": "sha256",
+        "mm_tensor_ipc": None,
+        "cudagraph_mm_encoder": True,
+        "max_prefill_cudagraph_capture_tokens": 2048,
+        "dflash_attention_backend": "FLASH_ATTN",
+        "dflash_kv_cache_dtype": "auto",
+        "use_replayssm": False,
+        "enable_qk_norm_rope_fusion": True,
+        "pframe_min_crop_px": 448,
+        "pframe_max_area_ratio": 0.45,
+        "pframe_include_bounds": False,
     },
 }
 

@@ -169,14 +169,18 @@ def main() -> None:
     parser.add_argument("--prefix-match-unit", type=int, default=None)
     parser.add_argument("--mamba-shared-prefix-checkpoint", action="store_true")
     parser.add_argument("--pframe-mode", choices=["off", "multiregion"], default="off")
+    parser.add_argument("--pframe-min-crop-px", type=int, default=448)
+    parser.add_argument("--pframe-upscale", type=float, default=1.0)
+    parser.add_argument("--pframe-include-bounds", action="store_true")
+    parser.add_argument("--pframe-max-area-ratio", type=float, default=0.45)
     parser.add_argument("--lora-path", default="")
-    parser.add_argument("--cudagraph-mm-encoder", action="store_true")
+    parser.add_argument("--cudagraph-mm-encoder", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--compile-mm-encoder", action="store_true")
-    parser.add_argument("--max-prefill-cudagraph-tokens", type=int, default=None)
-    parser.add_argument("--dflash-attn-backend", default=None)
-    parser.add_argument("--dflash-kv-dtype", default=None)
+    parser.add_argument("--max-prefill-cudagraph-tokens", type=int, default=2048)
+    parser.add_argument("--dflash-attn-backend", default="FLASH_ATTN")
+    parser.add_argument("--dflash-kv-dtype", default="auto")
     parser.add_argument("--use-replayssm", action="store_true")
-    parser.add_argument("--qk-norm-rope-fusion", action="store_true")
+    parser.add_argument("--qk-norm-rope-fusion", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--mm-tensor-ipc", default=None)
     args = parser.parse_args()
 
@@ -197,6 +201,10 @@ def main() -> None:
                 reasoning_effort=args.reasoning_effort,
                 s1_entropy_threshold=args.s1_entropy_threshold,
                 pframe_mode=args.pframe_mode,
+                pframe_min_crop_px=args.pframe_min_crop_px,
+                pframe_upscale=args.pframe_upscale,
+                pframe_include_bounds=args.pframe_include_bounds,
+                pframe_max_area_ratio=args.pframe_max_area_ratio,
                 lora_path=args.lora_path,
                 cudagraph_mm_encoder=args.cudagraph_mm_encoder,
                 compile_mm_encoder=args.compile_mm_encoder,

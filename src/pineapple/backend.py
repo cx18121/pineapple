@@ -108,8 +108,9 @@ def build_system_prompt(action_format: str, os_hint: str, pframe_mode: str = "of
     if pframe_mode == "multiregion":
         if action_format == "compact":
             pframe_rule = (
-                "\nWhen changed region crops R1..RN are shown instead of a full screen, "
-                "use rc(r,x,y) for coordinates inside region r's 0..1000 crop, or click(x,y) for coordinates on the latest full keyframe."
+                "\nWhen changed crops Region @1..@N are shown instead of a full screen, "
+                "prefix coordinates inside Region @r with @r: using that crop's own 0..1000 grid (e.g. click(@1:500,300)), "
+                "or omit @r: for coordinates on the latest full screen (e.g. click(500,300))."
             )
         else:
             pframe_rule = (
@@ -126,11 +127,11 @@ def build_system_prompt(action_format: str, os_hint: str, pframe_mode: str = "of
     )
     if action_format == "compact":
         os_verbs = ' | app("Name")' if os_hint == "macos" else ' | goto("url") | back()'
-        reg_verbs = " | rc(r,x,y)" if pframe_mode == "multiregion" else ""
         return (
             f"{core}\n"
-            "Output ONLY 1 to 3 semicolon-separated actions on ONE line with no surrounding text:\n"
-            f'click(x,y){reg_verbs} | dbl(x,y) | rclick(x,y) | hover(x,y) | drag(x1,y1,x2,y2) | type("text",submit=0,replace=0) | key("Name") | scroll(x,y,dy){os_verbs} | wait() | done("result")'
+            "Output ONLY 1 to 4 semicolon-separated actions on ONE line with numeric coordinates and no surrounding text "
+            '(chain deterministic steps like click(500,240); type("user"); key("Tab"); type("pass",enter=1) and stop when visual verification is needed):\n'
+            f'click(x,y) | dbl(x,y) | triple(x,y) | rclick(x,y) | hover(x,y) | drag(x1,y1,x2,y2) | scroll(x,y,"up"|"down"|"left"|"right",n) | type("text",enter=0,clear=0) | key("combo"){os_verbs} | wait(sec) | done("result") | fail("reason")'
         )
     return (
         f"{core}\n"
@@ -172,7 +173,9 @@ class ActionResult:
     app: str = ""
     url: str = ""
     key: str = ""
+    scroll_dx: int = 0
     scroll_dy: int = 0
+    wait_s: float = 0.0
     done: bool = False
     status: str = ""
     result: str = ""
@@ -285,6 +288,27 @@ def _split_compact_chain(text: str) -> list[str]:
     return parts
 
 
+_PT_RE = r"(?:@(\d{1,2})\s*[:(]\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)?|(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?))"
+
+
+def _resolve_point_groups(
+    reg_s: str | None,
+    rx_s: str | None,
+    ry_s: str | None,
+    gx_s: str | None,
+    gy_s: str | None,
+    width: int,
+    height: int,
+    regions: list[RegionBox] | tuple[RegionBox, ...],
+) -> tuple[int, int, int, int]:
+    if reg_s is not None:
+        px, py, nx, ny, _ = resolve_region_coordinate(
+            [int(reg_s), float(rx_s or 0.0), float(ry_s or 0.0)], regions, width, height
+        )
+        return px, py, nx, ny
+    return norm_to_px(float(gx_s or 0.0), float(gy_s or 0.0), width, height)
+
+
 def _parse_single_compact(
     seg: str,
     width: int,
@@ -295,25 +319,41 @@ def _parse_single_compact(
     s = seg.strip()
     if not s:
         return None
-    m = re.match(r"^(rc|rdbl|rrclick|rhover)\(\s*(\d{1,2})\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$", s)
+    m = re.match(r"^(rc|rdbl|rtriple|rrclick|rhover)\(\s*(\d{1,2})\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$", s)
     if m:
-        verb_map = {"rc": "left_click", "rdbl": "double_click", "rrclick": "right_click", "rhover": "hover"}
+        verb_map = {
+            "rc": "left_click",
+            "rdbl": "double_click",
+            "rtriple": "triple_click",
+            "rrclick": "right_click",
+            "rhover": "hover",
+        }
         verb = verb_map[m.group(1)]
-        reg_id = int(m.group(2))
         px, py, nx, ny, _ = resolve_region_coordinate(
-            [reg_id, float(m.group(3)), float(m.group(4))], regions, width, height
+            [int(m.group(2)), float(m.group(3)), float(m.group(4))], regions, width, height
         )
         return ActionResult(frame_id=frame_id, action=verb, x=px, y=py, norm_x=nx, norm_y=ny)
-    m = re.match(r"^(click|dbl|double_click|rclick|right_click|hover)\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$", s)
+    m = re.match(rf"^(click|dbl|double_click|triple|triple_click|rclick|right_click|hover)\(\s*{_PT_RE}\s*\)$", s)
     if m:
-        verb_map = {"click": "left_click", "dbl": "double_click", "rclick": "right_click"}
+        verb_map = {
+            "click": "left_click",
+            "dbl": "double_click",
+            "triple": "triple_click",
+            "rclick": "right_click",
+        }
         verb = verb_map.get(m.group(1), m.group(1))
-        px, py, nx, ny = norm_to_px(float(m.group(2)), float(m.group(3)), width, height)
+        px, py, nx, ny = _resolve_point_groups(
+            m.group(2), m.group(3), m.group(4), m.group(5), m.group(6), width, height, regions
+        )
         return ActionResult(frame_id=frame_id, action=verb, x=px, y=py, norm_x=nx, norm_y=ny)
-    m = re.match(r"^drag\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\)$", s)
+    m = re.match(rf"^drag\(\s*{_PT_RE}\s*,\s*{_PT_RE}\s*\)$", s)
     if m:
-        px, py, nx, ny = norm_to_px(float(m.group(1)), float(m.group(2)), width, height)
-        ex, ey, enx, eny = norm_to_px(float(m.group(3)), float(m.group(4)), width, height)
+        px, py, nx, ny = _resolve_point_groups(
+            m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), width, height, regions
+        )
+        ex, ey, enx, eny = _resolve_point_groups(
+            m.group(6), m.group(7), m.group(8), m.group(9), m.group(10), width, height, regions
+        )
         return ActionResult(
             frame_id=frame_id,
             action="drag",
@@ -326,28 +366,43 @@ def _parse_single_compact(
             norm_end_x=enx,
             norm_end_y=eny,
         )
-    m = re.match(r'^type\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*"((?:\\.|[^"\\])*)"(.*)\)$', s)
+    m = re.match(rf'^type\(\s*{_PT_RE}\s*,\s*"((?:\\.|[^"\\])*)"(.*)\)$', s)
     if m:
-        px, py, nx, ny = norm_to_px(float(m.group(1)), float(m.group(2)), width, height)
-        txt = m.group(3).replace('\\"', '"').replace("\\n", "\n")
-        flags = m.group(4)
-        sub = bool(re.search(r"submit\s*=\s*(1|true)", flags, re.I))
-        rep = bool(re.search(r"replace\s*=\s*(1|true)", flags, re.I))
+        px, py, nx, ny = _resolve_point_groups(
+            m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), width, height, regions
+        )
+        txt = m.group(6).replace('\\"', '"').replace("\\n", "\n")
+        flags = m.group(7)
+        sub = bool(re.search(r"(?:enter|submit)\s*=\s*(1|true)", flags, re.I))
+        rep = bool(re.search(r"(?:clear|replace)\s*=\s*(1|true)", flags, re.I))
         return ActionResult(frame_id=frame_id, action="type_at", x=px, y=py, norm_x=nx, norm_y=ny, text=txt, submit=sub, replace=rep)
     m = re.match(r'^type\(\s*"((?:\\.|[^"\\])*)"(.*)\)$', s)
     if m:
         txt = m.group(1).replace('\\"', '"').replace("\\n", "\n")
         flags = m.group(2)
-        sub = bool(re.search(r"submit\s*=\s*(1|true)", flags, re.I))
-        rep = bool(re.search(r"replace\s*=\s*(1|true)", flags, re.I))
+        sub = bool(re.search(r"(?:enter|submit)\s*=\s*(1|true)", flags, re.I))
+        rep = bool(re.search(r"(?:clear|replace)\s*=\s*(1|true)", flags, re.I))
         return ActionResult(frame_id=frame_id, action="type", text=txt, submit=sub, replace=rep)
     m = re.match(r"""^key\(\s*["']?([A-Za-z0-9_+\- ]+)["']?\s*\)$""", s)
     if m:
         return ActionResult(frame_id=frame_id, action="key", key=m.group(1).strip())
-    m = re.match(r"^scroll\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*,\s*(-?\d{1,5})\s*\)$", s)
+    m = re.match(rf"""^scroll\(\s*{_PT_RE}\s*,\s*["']?(up|down|left|right)["']?(?:\s*,\s*(\d+(?:\.\d+)?))?\s*\)$""", s, re.I)
     if m:
-        px, py, nx, ny = norm_to_px(float(m.group(1)), float(m.group(2)), width, height)
-        return ActionResult(frame_id=frame_id, action="scroll", x=px, y=py, norm_x=nx, norm_y=ny, scroll_dy=int(m.group(3)))
+        px, py, nx, ny = _resolve_point_groups(
+            m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), width, height, regions
+        )
+        direction = m.group(6).lower()
+        notches = float(m.group(7)) if m.group(7) is not None else 5.0
+        delta = max(50, min(3000, int(round(notches * 100.0))))
+        dx = delta if direction == "right" else (-delta if direction == "left" else 0)
+        dy = delta if direction == "up" else (-delta if direction == "down" else 0)
+        return ActionResult(frame_id=frame_id, action="scroll", x=px, y=py, norm_x=nx, norm_y=ny, scroll_dx=dx, scroll_dy=dy)
+    m = re.match(rf"^scroll\(\s*{_PT_RE}\s*,\s*(-?\d{{1,5}})\s*\)$", s)
+    if m:
+        px, py, nx, ny = _resolve_point_groups(
+            m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), width, height, regions
+        )
+        return ActionResult(frame_id=frame_id, action="scroll", x=px, y=py, norm_x=nx, norm_y=ny, scroll_dy=int(m.group(6)))
     m = re.match(r"""^(?:app|open_app)\(\s*["']([^"']+)["']\s*\)$""", s)
     if m:
         return ActionResult(frame_id=frame_id, action="open_app", app=m.group(1).strip())
@@ -356,12 +411,18 @@ def _parse_single_compact(
         return ActionResult(frame_id=frame_id, action="goto", url=m.group(1).strip())
     if re.match(r"^(?:back|go_back)\(\s*\)$", s):
         return ActionResult(frame_id=frame_id, action="go_back")
-    if re.match(r"^wait\(\s*\)$", s):
-        return ActionResult(frame_id=frame_id, action="wait")
+    m = re.match(r"^wait\(\s*(\d+(?:\.\d+)?)?\s*\)$", s)
+    if m:
+        sec = float(m.group(1)) if m.group(1) is not None else 0.5
+        return ActionResult(frame_id=frame_id, action="wait", wait_s=min(max(sec, 0.1), 5.0))
     m = re.match(r'^done\(\s*(?:"((?:\\.|[^"\\])*)")?\s*\)$', s)
     if m:
         res_txt = (m.group(1) or "").replace('\\"', '"').replace("\\n", "\n")
         return ActionResult(frame_id=frame_id, action="terminate", done=True, status="success", result=res_txt)
+    m = re.match(r'^fail\(\s*(?:"((?:\\.|[^"\\])*)")?\s*\)$', s)
+    if m:
+        res_txt = (m.group(1) or "").replace('\\"', '"').replace("\\n", "\n")
+        return ActionResult(frame_id=frame_id, action="terminate", done=True, status="failure", result=res_txt)
     return None
 
 
@@ -379,9 +440,8 @@ def parse_compact_actions(
             out.append(parsed)
     if out:
         return out
-    # Fallback search if the model emitted brief prose before a compact call
     m = re.search(
-        r"""\b(?:rc|rdbl|rrclick|rhover|click|dbl|double_click|rclick|right_click|hover|drag|type|key|scroll|app|open_app|goto|back|go_back|wait|done)\([^)\n]*\)""",
+        r"""\b(?:rc|rdbl|rtriple|rrclick|rhover|click|dbl|double_click|triple|triple_click|rclick|right_click|hover|drag|type|key|scroll|app|open_app|goto|back|go_back|wait|done|fail)\([^)\n]*\)""",
         text,
     )
     if m:
@@ -409,26 +469,34 @@ def parse_compact_action(
     return base
 
 
+def _format_point(coord: list[Any]) -> str:
+    if len(coord) == 3:
+        return f"@{int(round(float(coord[0])))}:{int(round(float(coord[1])))},{int(round(float(coord[2])))}"
+    return f"{int(round(float(coord[0])))},{int(round(float(coord[1])))}"
+
+
 def format_compact_call(call_args: dict[str, Any]) -> str:
     act = str(call_args.get("action", "wait"))
     coord = call_args.get("coordinate")
-    if act in ("left_click", "double_click", "right_click", "hover", "mouse_move") and isinstance(coord, list):
-        if len(coord) == 3:
-            rv = {"left_click": "rc", "double_click": "rdbl", "right_click": "rrclick", "hover": "rhover", "mouse_move": "rhover"}[act]
-            return f"{rv}({int(round(float(coord[0])))},{int(round(float(coord[1])))},{int(round(float(coord[2])))})"
-        if len(coord) == 2:
-            v = {"left_click": "click", "double_click": "dbl", "right_click": "rclick", "mouse_move": "hover"}.get(act, act)
-            return f"{v}({int(round(float(coord[0])))},{int(round(float(coord[1])))})"
-    if act == "drag" and isinstance(coord, list) and len(coord) == 2:
+    if act in ("left_click", "double_click", "triple_click", "right_click", "hover", "mouse_move") and isinstance(coord, list) and len(coord) in (2, 3):
+        v = {
+            "left_click": "click",
+            "double_click": "dbl",
+            "triple_click": "triple",
+            "right_click": "rclick",
+            "mouse_move": "hover",
+        }.get(act, act)
+        return f"{v}({_format_point(coord)})"
+    if act == "drag" and isinstance(coord, list) and len(coord) in (2, 3):
         ec = call_args.get("end_coordinate") or call_args.get("to_coordinate") or [0, 0]
-        return f"drag({int(round(float(coord[0])))},{int(round(float(coord[1])))},{int(round(float(ec[0])))},{int(round(float(ec[1])))})"
+        return f"drag({_format_point(coord)},{_format_point(ec)})"
     if act == "type":
         txt = str(call_args.get("text") or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
         flags = []
         if _as_bool(call_args.get("replace", False)):
-            flags.append("replace=1")
+            flags.append("clear=1")
         if _as_bool(call_args.get("submit", False)):
-            flags.append("submit=1")
+            flags.append("enter=1")
         suffix = ("," + ",".join(flags)) if flags else ""
         return f'type("{txt}"{suffix})'
     if act == "key":
@@ -436,9 +504,11 @@ def format_compact_call(call_args: dict[str, Any]) -> str:
         k = "+".join(str(x) for x in keys) if isinstance(keys, list) else str(keys or "")
         return f'key("{k}")'
     if act == "scroll":
-        cx, cy = (int(round(float(coord[0]))), int(round(float(coord[1])))) if (isinstance(coord, list) and len(coord) >= 2) else (500, 500)
+        pt = _format_point(coord) if (isinstance(coord, list) and len(coord) in (2, 3)) else "500,500"
         dy = int(round(float(call_args.get("pixels") or 0)))
-        return f"scroll({cx},{cy},{dy})"
+        direction = "up" if dy > 0 else "down"
+        notches = max(1, int(round(abs(dy) / 100.0))) if dy != 0 else 5
+        return f'scroll({pt},"{direction}",{notches})'
     if act == "open_app":
         app = str(call_args.get("app") or call_args.get("text") or "").replace('"', '\\"')
         return f'app("{app}")'
@@ -449,6 +519,8 @@ def format_compact_call(call_args: dict[str, Any]) -> str:
         return "back()"
     if act == "terminate":
         res = str(call_args.get("result") or call_args.get("text") or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
+        if str(call_args.get("status", "success")).lower() == "failure":
+            return f'fail("{res}")' if res else 'fail("")'
         return f'done("{res}")' if res else "done()"
     return "wait()"
 

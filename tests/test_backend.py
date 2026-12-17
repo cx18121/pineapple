@@ -67,17 +67,39 @@ def test_tool_schema_and_action_parsing() -> None:
     assert done_act is not None and done_act.done and done_act.result == "The Girl You Lost - £12.29"
 
     assert format_compact_call({"action": "left_click", "coordinate": [500, 315]}) == "click(500,315)"
-    assert format_compact_call({"action": "left_click", "coordinate": [1, 484, 500]}) == "rc(1,484,500)"
-    assert format_compact_call({"action": "type", "text": "vllm", "submit": True}) == 'type("vllm",submit=1)'
+    assert format_compact_call({"action": "left_click", "coordinate": [1, 484, 500]}) == "click(@1:484,500)"
+    assert format_compact_call({"action": "type", "text": "vllm", "submit": True}) == 'type("vllm",enter=1)'
+    assert format_compact_call({"action": "scroll", "coordinate": [500, 500], "pixels": -500}) == 'scroll(500,500,"down",5)'
+    assert format_compact_call({"action": "scroll", "coordinate": [500, 500], "pixels": 300}) == 'scroll(500,500,"up",3)'
     assert format_compact_call({"action": "terminate", "result": "ok"}) == 'done("ok")'
+    assert format_compact_call({"action": "terminate", "status": "failure", "result": "blocked"}) == 'fail("blocked")'
 
-    # Type separation: click(r, x, y) with 3 args is rejected; rc(1, lx, ly) resolves inside region 1.
+    # Universal orthogonal point syntax: click(r, x, y) with 3 bare args is rejected;
+    # @r:x,y works across ALL pointer verbs (click, dbl, triple, rclick, hover, drag, scroll).
     from pineapple.pframe import RegionBox
 
     reg1 = RegionBox(region_id=1, x0=960, y0=96, x1=1152, y1=224, nx0=750, ny0=133, nx1=900, ny1=311)
     assert parse_compact_action("click(1,966,38)", 1280, 720, 8, regions=[reg1]) is None
-    rc_act = parse_compact_action("rc(1,500,500)", 1280, 720, 9, regions=[reg1])
+    at_click = parse_compact_action("click(@1:500,500)", 1280, 720, 9, regions=[reg1])
+    assert at_click is not None and at_click.action == "left_click" and at_click.x == 1056 and at_click.y == 160
+    rc_act = parse_compact_action("rc(1,500,500)", 1280, 720, 10, regions=[reg1])
     assert rc_act is not None and rc_act.action == "left_click" and rc_act.x == 1056 and rc_act.y == 160
+    tr_act = parse_compact_action("triple(@1:500,500)", 1280, 720, 11, regions=[reg1])
+    assert tr_act is not None and tr_act.action == "triple_click" and tr_act.x == 1056 and tr_act.y == 160
+    dg_act = parse_compact_action("drag(@1:0,500, 500,500)", 1280, 720, 12, regions=[reg1])
+    assert dg_act is not None and dg_act.action == "drag" and dg_act.x == 960 and dg_act.end_x == 640
+    sc_down = parse_compact_action('scroll(500,500,"down",5)', 1280, 720, 13, regions=[reg1])
+    assert sc_down is not None and sc_down.action == "scroll" and sc_down.scroll_dy == -500 and sc_down.scroll_dx == 0
+    sc_up = parse_compact_action('scroll(@1:500,500,"up",3)', 1280, 720, 14, regions=[reg1])
+    assert sc_up is not None and sc_up.action == "scroll" and sc_up.scroll_dy == 300 and sc_up.x == 1056
+    sc_right = parse_compact_action('scroll(500,500,"right",4)', 1280, 720, 15, regions=[reg1])
+    assert sc_right is not None and sc_right.scroll_dx == 400 and sc_right.scroll_dy == 0
+    ty_new = parse_compact_action('type("hello", enter=1, clear=1)', 1280, 720, 16)
+    assert ty_new is not None and ty_new.submit is True and ty_new.replace is True
+    wt_act = parse_compact_action("wait(1.5)", 1280, 720, 17)
+    assert wt_act is not None and wt_act.action == "wait" and wt_act.wait_s == 1.5
+    fl_act = parse_compact_action('fail("login captcha")', 1280, 720, 18)
+    assert fl_act is not None and fl_act.done is True and fl_act.status == "failure" and fl_act.result == "login captcha"
 
 
 def test_action_repeat_escalates_only_when_stagnant_or_looping() -> None:

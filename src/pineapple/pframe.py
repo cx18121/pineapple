@@ -23,11 +23,18 @@ class RegionBox:
     nx1: int
     ny1: int
 
-    def crop_from(self, rgb: np.ndarray) -> Image.Image:
-        return Image.fromarray(rgb[self.y0 : self.y1, self.x0 : self.x1])
+    def crop_from(self, rgb: np.ndarray, upscale: float = 1.0) -> Image.Image:
+        img = Image.fromarray(rgb[self.y0 : self.y1, self.x0 : self.x1])
+        if upscale > 1.01:
+            nw = max(1, int(round(img.width * upscale)))
+            nh = max(1, int(round(img.height * upscale)))
+            img = img.resize((nw, nh), Image.Resampling.BICUBIC)
+        return img
 
-    def tag(self) -> str:
-        return f"R{self.region_id}[{self.nx0},{self.ny0},{self.nx1},{self.ny1}]:"
+    def tag(self, include_bounds: bool = True) -> str:
+        if include_bounds:
+            return f"R{self.region_id}[{self.nx0},{self.ny0},{self.nx1},{self.ny1}]:"
+        return f"Region @{self.region_id}:"
 
     def contains_px(self, px_x: int, px_y: int) -> bool:
         return self.x0 <= px_x <= self.x1 and self.y0 <= px_y <= self.y1
@@ -127,11 +134,15 @@ def cluster_dirty_coords(
         x1 = min(width, tx1 * tile_size)
         y1 = min(height, ty1 * tile_size)
         if x1 - x0 < min_crop_px:
-            x0 = max(0, min(width - min_crop_px, x0))
+            pad_x = min_crop_px - (x1 - x0)
+            x0 = max(0, x0 - pad_x // 2)
             x1 = min(width, x0 + min_crop_px)
+            x0 = max(0, x1 - min_crop_px)
         if y1 - y0 < min_crop_px:
-            y0 = max(0, min(height - min_crop_px, y0))
+            pad_y = min_crop_px - (y1 - y0)
+            y0 = max(0, y0 - pad_y // 2)
             y1 = min(height, y0 + min_crop_px)
+            y0 = max(0, y1 - min_crop_px)
         regions.append(
             RegionBox(
                 region_id=idx,
@@ -156,6 +167,7 @@ def build_pframe_regions(
     halo: int = 1,
     merge_gap: int = 2,
     max_regions: int = 3,
+    min_crop_px: int = 64,
 ) -> tuple[list[RegionBox], float]:
     h, w, _ = cur_rgb.shape
     if prev_rgb is None or prev_rgb.shape != cur_rgb.shape:
@@ -171,6 +183,7 @@ def build_pframe_regions(
         halo=halo,
         merge_gap=merge_gap,
         max_regions=max_regions,
+        min_crop_px=min_crop_px,
     )
     # Effective area ratio of the expanded crops relative to full frame
     crop_area = sum((r.x1 - r.x0) * (r.y1 - r.y0) for r in regions)

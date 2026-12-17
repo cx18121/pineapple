@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, fields
 import inspect
+import os
 import time
 from typing import Any
 import uuid
@@ -48,22 +49,25 @@ class EngineConfig:
     reasoning_effort: str = "low"
     s1_entropy_threshold: float = 0.85
     pframe_mode: str = "off"
-    pframe_max_area_ratio: float = 0.35
+    pframe_max_area_ratio: float = 0.45
     pframe_max_gop: int = 7
+    pframe_min_crop_px: int = 448
+    pframe_upscale: float = 1.0
+    pframe_include_bounds: bool = False
     lora_path: str = ""
     max_lora_rank: int = 32
     use_mm_uuids: bool = True
     disable_video_modality: bool = True
-    prefix_caching_hash_algo: str = "xxhash"
+    prefix_caching_hash_algo: str = "sha256"
     mm_tensor_ipc: str | None = None
-    cudagraph_mm_encoder: bool = False
+    cudagraph_mm_encoder: bool = True
     encoder_cudagraph_token_budgets: tuple[int, ...] = (64, 128, 256, 512, 1024)
     encoder_cudagraph_max_vision_items_per_batch: int = 8
     compile_mm_encoder: bool = False
-    max_prefill_cudagraph_capture_tokens: int | None = None
-    enable_qk_norm_rope_fusion: bool = False
-    dflash_attention_backend: str | None = None
-    dflash_kv_cache_dtype: str | None = None
+    max_prefill_cudagraph_capture_tokens: int | None = 2048
+    enable_qk_norm_rope_fusion: bool = True
+    dflash_attention_backend: str | None = "FLASH_ATTN"
+    dflash_kv_cache_dtype: str | None = "auto"
     use_replayssm: bool = False
     replayssm_buffer_len: int = 16
 
@@ -198,6 +202,9 @@ class InProcVLLMBackend:
             self._init_vllm_engine()
 
     def _init_vllm_engine(self) -> None:
+        if self.config.mm_tensor_ipc == "torch_shm":
+            os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+
         from vllm.engine.arg_utils import AsyncEngineArgs
         from vllm.sampling_params import SamplingParams
         from vllm.v1.engine.async_llm import AsyncLLM
@@ -377,7 +384,11 @@ class InProcVLLMBackend:
                 repeat_streak=eff_repeat,
             )
             if self.config.pframe_mode == "multiregion" and not rollover_due:
-                regions, area_ratio = build_pframe_regions(sess.last_rgb, canvas_rgb)
+                regions, area_ratio = build_pframe_regions(
+                    sess.last_rgb,
+                    canvas_rgb,
+                    min_crop_px=self.config.pframe_min_crop_px,
+                )
                 if should_send_pframe(
                     step_count=sess.step_count,
                     use_thinking=use_thinking,
@@ -389,12 +400,17 @@ class InProcVLLMBackend:
                 ):
                     sent_pframe = True
                     active_regions = regions
-                    step_images = [r.crop_from(canvas_rgb) for r in regions]
+                    step_images = [r.crop_from(canvas_rgb, upscale=self.config.pframe_upscale) for r in regions]
                     user_content: list[dict[str, Any]] = []
                     for r in regions:
-                        user_content.append({"type": "text", "text": r.tag()})
+                        user_content.append({"type": "text", "text": r.tag(include_bounds=self.config.pframe_include_bounds)})
                         user_content.append({"type": "image"})
-                    user_content.append({"type": "text", "text": prompt_text})
+                    pframe_cue = (
+                        "Changed crop(s) above; use @r:x,y inside Region @r or x,y on full screen. "
+                        if compact
+                        else ""
+                    )
+                    user_content.append({"type": "text", "text": f"{pframe_cue}{prompt_text}"})
                     pending_user_msg = {"role": "user", "content": user_content}
 
             if pending_user_msg is None:

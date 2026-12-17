@@ -20,6 +20,17 @@ def test_multiregion_clustering_and_roundtrip_mapping() -> None:
     assert area_ratio < 0.15
     assert regions[0].region_id == 1 and regions[1].region_id == 2
     assert regions[0].tag().startswith("R1[") and regions[1].tag().startswith("R2[")
+    assert regions[0].tag(include_bounds=False) == "Region @1:"
+
+    # Centered min_crop_px expansion keeps small dirty targets centered inside >=384x384 context
+    small_cur = base.copy()
+    small_cur[340:380, 620:660] = (10, 10, 200)
+    padded, _ = build_pframe_regions(base, small_cur, min_crop_px=384)
+    assert len(padded) == 1
+    assert (padded[0].x1 - padded[0].x0) >= 384 and (padded[0].y1 - padded[0].y0) >= 384
+    assert padded[0].contains_px(640, 360)
+    up = padded[0].crop_from(small_cur, upscale=2.0)
+    assert up.width == (padded[0].x1 - padded[0].x0) * 2
 
     # Roundtrip target inside Region 1
     enc1 = encode_global_to_region_coord(208, 144, regions, 1280, 720)

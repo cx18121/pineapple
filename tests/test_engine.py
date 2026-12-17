@@ -148,7 +148,7 @@ def test_speculative_config_modes() -> None:
         supported,
     )
     assert kw["limit_mm_per_prompt"] == {"video": 0}
-    assert kw["prefix_caching_hash_algo"] == "xxhash"
+    assert kw["prefix_caching_hash_algo"] == "sha256"
     assert kw["mm_tensor_ipc"] == "torch_shm"
     assert kw["use_replayssm"] is True and kw["replayssm_buffer_len"] == 16
     assert kw["speculative_config"]["attention_backend"] == "FLASH_ATTN"
@@ -156,6 +156,12 @@ def test_speculative_config_modes() -> None:
     assert kw["compilation_config"]["cudagraph_mm_encoder"] is True
     assert kw["compilation_config"]["max_prefill_cudagraph_capture_tokens"] == 2048
     assert kw["compilation_config"]["pass_config"] == {"enable_qk_norm_rope_fusion": True}
+
+    default_kw = build_engine_kwargs(EngineConfig(), supported)
+    assert default_kw["compilation_config"]["cudagraph_mm_encoder"] is True
+    assert default_kw["compilation_config"]["max_prefill_cudagraph_capture_tokens"] == 2048
+    assert default_kw["speculative_config"]["attention_backend"] == "FLASH_ATTN"
+    assert "mm_tensor_ipc" not in default_kw and "use_replayssm" not in default_kw
 
 
 def test_inproc_zero_copy_compound_cached_tokens_and_rollover() -> None:
@@ -290,7 +296,7 @@ def test_inproc_multiregion_pframe_and_s2_keyframe_reset() -> None:
 
     eng = _PFrameFakeLLM()
     be = InProcVLLMBackend(
-        config=EngineConfig(pframe_mode="multiregion", pframe_max_area_ratio=0.35, pframe_max_gop=7),
+        config=EngineConfig(pframe_mode="multiregion", pframe_max_area_ratio=0.35, pframe_max_gop=7, pframe_min_crop_px=64),
         engine=eng,
         tokenizer=tok,
     )

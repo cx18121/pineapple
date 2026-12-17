@@ -545,10 +545,22 @@ class CDPBrowser:
             if settle_anim_s > 0.0 and self._frames and not self._loading_frame:
                 has_finite_anims = False
                 try:
-                    n_anims = await self.evaluate_json(
-                        "document.getAnimations().filter(a => a.playState === 'running' && "
-                        "(a.effect && a.effect.getTiming ? a.effect.getTiming().iterations : 1) !== Infinity).length"
+                    anim_res = await self.send(
+                        "Runtime.evaluate",
+                        {
+                            "expression": (
+                                "new Promise(r => requestAnimationFrame(() => setTimeout(() => {"
+                                "  const n = document.getAnimations().filter(a => a.playState === 'running' && "
+                                "    (a.effect && a.effect.getTiming ? a.effect.getTiming().iterations : 1) !== Infinity).length;"
+                                "  r(n);"
+                                "}, 0)))"
+                            ),
+                            "awaitPromise": True,
+                            "returnByValue": True,
+                        },
+                        timeout=0.08,
                     )
+                    n_anims = (anim_res.get("result") or {}).get("value")
                     has_finite_anims = bool(n_anims and int(n_anims) > 0)
                 except Exception:
                     has_finite_anims = False
@@ -754,11 +766,11 @@ class CDPBrowser:
         if kind != "wait":
             self._min_capture_seq = self._frame_seq
             self._frame_event.clear()
-        before_tabs = set(self._tab_order) if (check_popups and kind in ("left_click", "double_click", "key", "type", "type_at")) else set()
+        before_tabs = set(self._tab_order) if (check_popups and kind in ("left_click", "double_click", "triple_click", "key", "type", "type_at")) else set()
         x = int(act.get("x", 0))
         y = int(act.get("y", 0))
-        if kind in ("left_click", "double_click", "right_click"):
-            clicks = 2 if kind == "double_click" else 1
+        if kind in ("left_click", "double_click", "triple_click", "right_click"):
+            clicks = 3 if kind == "triple_click" else (2 if kind == "double_click" else 1)
             button = "right" if kind == "right_click" else "left"
             tasks = [self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})]
             for count in range(1, clicks + 1):
@@ -874,17 +886,24 @@ class CDPBrowser:
                     for p in parts[:-1]:
                         mask |= mod_bits[p.lower()]
                     await self._dispatch_single_key(parts[-1], modifiers=mask)
+                elif "+" not in raw_key and " " in raw_key:
+                    for tok in raw_key.split():
+                        await self._dispatch_single_key(tok)
                 else:
                     for part in parts:
                         await self._dispatch_single_key(part)
         elif kind == "scroll":
+            dx = int(act.get("scroll_dx", 0))
             dy = int(act.get("scroll_dy", 0))
             if 0 < abs(dy) <= 20:
                 dy *= 40
-            await self.send("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": x or 640, "y": y or 360, "deltaX": 0, "deltaY": -dy})
+            if 0 < abs(dx) <= 20:
+                dx *= 40
+            await self.send("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": x or 640, "y": y or 360, "deltaX": dx, "deltaY": -dy})
             await asyncio.sleep(0.05)
         elif kind == "wait":
-            await asyncio.sleep(0.15)
+            wait_s = float(act.get("wait_s") or 0.15)
+            await asyncio.sleep(min(max(wait_s, 0.1), 5.0))
         if before_tabs:
             await self._attach_new_popup_if_any(before_tabs)
         for sub in act.get("extra_actions") or []:
