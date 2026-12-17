@@ -330,3 +330,41 @@ def test_inproc_multiregion_pframe_and_s2_keyframe_reset() -> None:
         assert be._sessions["mr"].pframe_streak == 0
 
     asyncio.run(run())
+
+
+def test_inproc_uses_renderer_render_cmpl_async() -> None:
+    tok = _FakeTokenizer()
+    rendered_inputs: list[dict] = []
+
+    class _FakeRenderer:
+        async def render_cmpl_async(self, prompts):
+            rendered_inputs.append(prompts[0])
+            return [{"type": "multimodal", "rendered": True, **prompts[0]}]
+
+    class _RendererEngine(_FakeAsyncLLM):
+        def __init__(self) -> None:
+            super().__init__()
+            self.renderer = _FakeRenderer()
+            self.received: list[dict] = []
+
+        async def generate(self, prompt_input, sampling_params, request_id, **kwargs):
+            self.received.append(prompt_input)
+            yield _FakeRequestOutput(
+                outputs=[_FakeCompletion(text="click(500,300)", token_ids=[1, 2], logprobs=[])],
+                prompt_token_ids=list(range(900)),
+                num_cached_tokens=0,
+            )
+
+    eng = _RendererEngine()
+    be = InProcVLLMBackend(config=EngineConfig(model="nvidia/Qwen3.8-27B-NVFP4"), engine=eng, tokenizer=tok)
+
+    async def run() -> None:
+        be.open_session("r1", SessionConfig(width=1280, height=720, instruction="Click button", action_format="compact"))
+        res = await be.step("r1", np.zeros((720, 1280, 3), dtype=np.uint8), 0)
+        assert res.action == "left_click" and res.x == 640 and res.y == 216
+        assert len(rendered_inputs) == 1
+        assert eng.received[0].get("type") == "multimodal" and eng.received[0].get("rendered") is True
+        assert "multi_modal_uuids" in eng.received[0]
+
+    asyncio.run(run())
+

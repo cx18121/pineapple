@@ -82,12 +82,35 @@ def test_tool_schema_and_action_parsing() -> None:
     assert parse_compact_action("click(1,966,38)", 1280, 720, 8, regions=[reg1]) is None
     at_click = parse_compact_action("click(@1:500,500)", 1280, 720, 9, regions=[reg1])
     assert at_click is not None and at_click.action == "left_click" and at_click.x == 1056 and at_click.y == 160
+    at_global = parse_compact_action("click(@0:500,500)", 1280, 720, 9, regions=[reg1])
+    assert at_global is not None and at_global.action == "left_click" and at_global.x == 640 and at_global.y == 360
     rc_act = parse_compact_action("rc(1,500,500)", 1280, 720, 10, regions=[reg1])
     assert rc_act is not None and rc_act.action == "left_click" and rc_act.x == 1056 and rc_act.y == 160
     tr_act = parse_compact_action("triple(@1:500,500)", 1280, 720, 11, regions=[reg1])
     assert tr_act is not None and tr_act.action == "triple_click" and tr_act.x == 1056 and tr_act.y == 160
-    dg_act = parse_compact_action("drag(@1:0,500, 500,500)", 1280, 720, 12, regions=[reg1])
+    dg_act = parse_compact_action("drag(@1:0,500, @0:500,500)", 1280, 720, 12, regions=[reg1])
     assert dg_act is not None and dg_act.action == "drag" and dg_act.x == 960 and dg_act.end_x == 640
+    import re
+    from pineapple.backend import COMPACT_ACTION_REGEX
+    for valid_call in (
+        "click(500,312)",
+        "click(@1:500,312)",
+        "click(@0:966,36)",
+        "dbl(100,200)",
+        "triple(@1:400,500)",
+        "rclick(300,400)",
+        "drag(@1:100,200,@0:800,400)",
+        'scroll(500,500,"down",5)',
+        'type("hello",enter=1,clear=0)',
+        'key("Control+a")',
+        'goto("https://example.com")',
+        "back()",
+        'app("Notes")',
+        "wait(1.5)",
+        'done("ok")',
+        'fail("blocked")',
+    ):
+        assert re.fullmatch(COMPACT_ACTION_REGEX, valid_call), f"COMPACT_ACTION_REGEX rejected {valid_call!r}"
     sc_down = parse_compact_action('scroll(500,500,"down",5)', 1280, 720, 13, regions=[reg1])
     assert sc_down is not None and sc_down.action == "scroll" and sc_down.scroll_dy == -500 and sc_down.scroll_dx == 0
     sc_up = parse_compact_action('scroll(@1:500,500,"up",3)', 1280, 720, 14, regions=[reg1])

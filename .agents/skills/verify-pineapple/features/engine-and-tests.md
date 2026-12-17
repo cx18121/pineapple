@@ -6,7 +6,7 @@ In-process engine (`src/pineapple/engine.py`, `pineapple serve --backend vllm-in
 
 - `eng-cli-dispatch` exposes unified `uv run pineapple <serve|browser|mac>` entrypoints (`src/pineapple/cli.py`).
 - `eng-pytest-suite` verifies `32x32` tile-delta roundtrip, `VisualStateTracker` `peek`/`commit`, schema/compound action parsing, constant Qwen3.8 S1/S2 prefix, `48K` rollover, atomic preemption, `AsyncLLM.abort`, `Page.startScreencast`, headless `<select>`, `target="_blank"` auto-attach, `goto`/`go_back`, and workflow settle in `<5 s` offline (`tests/`).
-- `eng-inproc-async-llm` runs `InProcVLLMBackend` on a CUDA GPU host (`--backend vllm-inproc --spec-mode dflash2|mtp|none --max-model-len 65536`) passing `PIL.Image.fromarray(canvas_rgb)` directly via `multi_modal_data` and reporting `RequestOutput.num_cached_tokens`.
+- `eng-inproc-async-llm` runs `InProcVLLMBackend` on a CUDA GPU host (`--backend vllm-inproc --spec-mode dflash2|mtp|none --max-model-len 65536`) passing `PIL.Image.fromarray(canvas_rgb)` through vLLM `Renderer.render_cmpl_async()` with per-image `multi_modal_uuids`, defaulting to `cudagraph_mm_encoder=True`, `max_prefill_cudagraph_capture_tokens=2048`, `dflash_attention_backend="FLASH_ATTN"`, and `enable_qk_norm_rope_fusion=True` (and optional `--pframe-mode multiregion --pframe-min-crop-px 448`).
 - `eng-concurrent-abort` runs lock-free per-session `AsyncLLM.generate(req_id)` coroutines and aborts in-flight GPU decode immediately on `MSG_INTERRUPT`.
 
 ## How to get to it (user POV)

@@ -245,6 +245,18 @@ class InProcVLLMBackend:
             self._tokenizer = self._resolve_tokenizer()
         return self._tokenizer
 
+    async def _prepare_engine_input(self, prompt_input: dict[str, Any]) -> Any:
+        renderer = getattr(self._engine, "renderer", None)
+        if renderer is None:
+            return prompt_input
+        if hasattr(renderer, "render_cmpl_async"):
+            (engine_input,) = await renderer.render_cmpl_async([prompt_input])
+            return engine_input
+        if hasattr(renderer, "render_cmpl"):
+            (engine_input,) = renderer.render_cmpl([prompt_input])
+            return engine_input
+        return prompt_input
+
     def _make_sampling_params(
         self,
         max_tokens: int,
@@ -406,7 +418,8 @@ class InProcVLLMBackend:
                         user_content.append({"type": "text", "text": r.tag(include_bounds=self.config.pframe_include_bounds)})
                         user_content.append({"type": "image"})
                     pframe_cue = (
-                        "Changed crop(s) above; use @r:x,y inside Region @r or x,y on full screen. "
+                        "Changed crop(s) above; prefix @r: inside Region @r (e.g. click(@1:500,300)) "
+                        "or @0: on the full screen (e.g. click(@0:966,36)). "
                         if compact
                         else ""
                     )
@@ -473,7 +486,8 @@ class InProcVLLMBackend:
             gen_kwargs: dict[str, Any] = {"request_id": req_id}
             if self._lora_request is not None:
                 gen_kwargs["lora_request"] = self._lora_request
-            async for out in self._engine.generate(prompt_input, sampling_params, **gen_kwargs):
+            engine_input = await self._prepare_engine_input(prompt_input)
+            async for out in self._engine.generate(engine_input, sampling_params, **gen_kwargs):
                 final_out = out
                 outs = getattr(out, "outputs", None)
                 if outs and (getattr(outs[0], "text", "") or getattr(outs[0], "token_ids", None)):

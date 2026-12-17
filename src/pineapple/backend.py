@@ -72,18 +72,23 @@ def build_computer_use_tool(os_hint: str) -> dict[str, Any]:
 
 COMPUTER_USE_TOOL: dict[str, Any] = build_computer_use_tool("browser")
 
+_PT_PAT = r"(?:@\d{1,2}:\d{1,4},\d{1,4}|\d{1,4},\d{1,4})"
 COMPACT_ACTION_REGEX = (
-    r"(click\(\d{1,4},\d{1,4}\)"
-    r"|double_click\(\d{1,4},\d{1,4}\)"
-    r"|right_click\(\d{1,4},\d{1,4}\)"
-    r"|hover\(\d{1,4},\d{1,4}\)"
-    r"|drag\(\d{1,4},\d{1,4},\d{1,4},\d{1,4}\)"
-    r"|type\(\d{1,4},\d{1,4},\"[^\"\\]{1,200}\"\)"
-    r"|type\(\"[^\"\\]{1,200}\"\)"
-    r"|key\([A-Za-z0-9_+\-]{1,32}\)"
-    r"|scroll\(\d{1,4},\d{1,4},-?\d{1,4}\)"
-    r"|wait\(\)"
-    r"|done\(\))"
+    rf"(click\({_PT_PAT}\)"
+    rf"|dbl\({_PT_PAT}\)"
+    rf"|triple\({_PT_PAT}\)"
+    rf"|rclick\({_PT_PAT}\)"
+    rf"|hover\({_PT_PAT}\)"
+    rf"|drag\({_PT_PAT},{_PT_PAT}\)"
+    rf"|scroll\({_PT_PAT},\"(up|down|left|right)\"(,\d{{1,2}})?\)"
+    rf"|type\(\"[^\"\\]{{1,200}}\"(,(enter|clear|submit|replace)=[01]){{0,2}}\)"
+    rf"|key\(\"[^\"\\]{{1,32}}\"\)"
+    rf"|goto\(\"[^\"\\]{{1,200}}\"\)"
+    rf"|back\(\)"
+    rf"|app\(\"[^\"\\]{{1,64}}\"\)"
+    rf"|wait\((\d{{1,2}}(\.\d)?)?\)"
+    rf"|done\((\"[^\"\\]{{0,200}}\")?\)"
+    rf"|fail\(\"[^\"\\]{{0,200}}\"\))"
 )
 
 XML_TOOL_PREFILL = "<tool_call>\n<function=computer_use>\n<parameter=action>"
@@ -109,8 +114,8 @@ def build_system_prompt(action_format: str, os_hint: str, pframe_mode: str = "of
         if action_format == "compact":
             pframe_rule = (
                 "\nWhen changed crops Region @1..@N are shown instead of a full screen, "
-                "prefix coordinates inside Region @r with @r: using that crop's own 0..1000 grid (e.g. click(@1:500,300)), "
-                "or omit @r: for coordinates on the latest full screen (e.g. click(500,300))."
+                "always prefix coordinates with @r: for Region @r's own 0..1000 crop (e.g. click(@1:500,300)) "
+                "or @0: for the latest full screen (e.g. click(@0:966,36))."
             )
         else:
             pframe_rule = (
