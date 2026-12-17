@@ -138,10 +138,6 @@ func writeLine(_ text: String) {
     }
 }
 
-func currentMousePos() -> CGPoint {
-    return CGEvent(source: nil)?.location ?? .zero
-}
-
 let eventSource = CGEventSource(stateID: .privateState)
 
 func postHover(x: Double, y: Double) {
@@ -274,9 +270,9 @@ func postTextViaClipboard(_ text: String) {
     let saved = snapshotPasteboard(pb)
     pb.clearContents()
     pb.setString(text, forType: .string)
-    usleep(10_000)
+    usleep(20_000)
     postKey(9, flags: .maskCommand)
-    usleep(80_000)
+    usleep(200_000)
     restorePasteboard(pb, saved)
 }
 
@@ -315,7 +311,7 @@ func postText(_ text: String, replace: Bool = false) {
         usleep(20_000)
     }
     guard !text.isEmpty else { return }
-    let needsPaste = text.count >= 80 || text.contains("\n") || !text.allSatisfy({ $0.isASCII })
+    let needsPaste = text.count >= 200 || !text.allSatisfy({ $0.isASCII })
     if needsPaste {
         postTextViaClipboard(text)
     } else {
@@ -394,7 +390,7 @@ func openOrFocusApp(_ rawName: String) -> Bool {
 }
 
 func currentEnvState() -> String {
-    var active = "Unknown"
+    var active = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Unknown"
     var seenVis = Set<String>()
     var visApps: [String] = []
     if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
@@ -516,9 +512,6 @@ while let line = readLine() {
         vals.withUnsafeBytes { hdr.append(contentsOf: $0) }
         writeAll(STDOUT_FILENO, hdr)
         writeAll(STDOUT_FILENO, data)
-    case "MOUSE_POS":
-        let pt = currentMousePos()
-        writeLine("{\"x\":\(Int(pt.x)),\"y\":\(Int(pt.y))}")
     case "HOVER":
         if parts.count >= 3, let x = Double(parts[1]), let y = Double(parts[2]) {
             postHover(x: x, y: y)
@@ -532,6 +525,11 @@ while let line = readLine() {
     case "DOUBLE_CLICK":
         if parts.count >= 3, let x = Double(parts[1]), let y = Double(parts[2]) {
             postMouseClick(x: x, y: y, button: .left, clickCount: 2)
+        }
+        writeLine("OK")
+    case "TRIPLE_CLICK":
+        if parts.count >= 3, let x = Double(parts[1]), let y = Double(parts[2]) {
+            postMouseClick(x: x, y: y, button: .left, clickCount: 3)
         }
         writeLine("OK")
     case "RIGHT_CLICK":

@@ -35,4 +35,4 @@ Preconditions:
 
 - `MockTargetBackend` cannot solve these four tasks (none have a `#ef4444` red target button). When no live `vllm` GPU is available, test DOM/CDP mechanics directly via scripted `CDPBrowser` actions and report full VLM completion as `verified-unreachable` due to unmet live `vllm` precondition.
 - In `error_recovery`, the red validation banner shifts `#submit-btn` downward on screen; any scripted test must re-query bounding boxes after the banner renders.
-- Use `--action-format tool` (not `compact`) for stateful multi-step tasks so S2 `<think>` stays in Qwen's native `computer_use` distribution.
+- Use `--action-format compact` for standard stateful runs or `--action-format tool` explicitly when verifying native XML `computer_use` parsing.

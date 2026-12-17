@@ -35,6 +35,6 @@ Preconditions:
 
 - `--dry-run` still opens `ScreenCaptureKit`, transmits live screenshots and `ENV_STATE` over WebSocket to `pineapple serve`, and writes a real `runs/<ts>_<sid>/` folder. Keep sensitive windows off screen before running `--dry-run` against a remote GPU.
 - Never run live (non-`--dry-run`) `pineapple mac` concurrently with another agent or while actively typing/clicking on the Mac: the display and input devices are a shared singleton. Press **`Cmd+Shift+.`** to abort cleanly at any step.
-- For open-ended macOS desktop tasks, keep default `--action-format tool`. Using `--action-format compact` with `S2` `<think>` removes Qwen's native `computer_use` tool schema and causes long out-of-distribution thinking loops.
+- Both `--action-format compact` (default recommended) and `--action-format tool` support stateful S1/S2 on macOS with `app("AppName")` / `open_app`.
 - macOS Retina displays may use scaled logical resolutions (such as `1710x1107` on a `2880x1864` panel). Always assert coordinates against `mac_desktop.logical_w` and `logical_h` reported by `INFO`.
 - After editing `src/pineapple/clients/mac_helper.swift`, `ensure_mac_helper()` recompiles `.mac_helper` automatically based on mtime; delete `.mac_helper` if testing a clean compile.

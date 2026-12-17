@@ -404,3 +404,44 @@ def test_inproc_budget_forcing_closes_truncated_think() -> None:
 
     asyncio.run(run())
 
+
+def test_inproc_cancel_during_budget_forcing_preserves_state_tracker() -> None:
+    class _OpenThinkTokenizer(_FakeTokenizer):
+        def apply_chat_template(self, messages, **kwargs) -> str:
+            return super().apply_chat_template(messages, **kwargs) + "\n<think>"
+
+    class _SlowContinuationLLM(_FakeAsyncLLM):
+        async def generate(self, prompt_input, sampling_params, request_id, **kwargs):
+            self.seen_prompts.append({"req_id": request_id})
+            if len(self.seen_prompts) == 1:
+                yield _FakeRequestOutput(
+                    outputs=[_FakeCompletion(text="Unfinished thinking...", token_ids=[1, 2], logprobs=[])],
+                    prompt_token_ids=list(range(900)),
+                )
+            else:
+                await asyncio.sleep(5.0)
+                yield _FakeRequestOutput(outputs=[_FakeCompletion(text="click(500,300)", token_ids=[1], logprobs=[])], prompt_token_ids=[1])
+
+    eng = _SlowContinuationLLM()
+    be = InProcVLLMBackend(
+        config=EngineConfig(model="nvidia/Qwen3.8-27B-NVFP4"),
+        engine=eng,
+        tokenizer=_OpenThinkTokenizer(),
+    )
+
+    async def run() -> None:
+        be.open_session("bfc", SessionConfig(width=1280, height=720, instruction="Click", action_format="compact"))
+        task = asyncio.create_task(be.step("bfc", np.zeros((720, 1280, 3), dtype=np.uint8), 0, force_thinking=True))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        cancelled = False
+        try:
+            await task
+        except asyncio.CancelledError:
+            cancelled = True
+        assert cancelled
+        assert len(be._sessions["bfc"].state_tracker.history) == 0
+        assert len(eng.aborted) == 1
+
+    asyncio.run(run())
+

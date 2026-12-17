@@ -819,21 +819,13 @@ class CDPBrowser:
                 "Input.dispatchMouseEvent",
                 {"type": "mouseReleased", "x": ex, "y": ey, "button": "left", "buttons": 0, "clickCount": 1},
             )
-        elif kind == "type_at":
-            await asyncio.gather(
-                self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}),
-                self.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}),
-                self.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}),
-            )
-            text = str(act.get("text", ""))
-            if not await self._try_select_by_text(text):
-                if act.get("replace"):
-                    await self._select_all_and_clear()
-                if text:
-                    await self.send("Input.insertText", {"text": text})
-                if act.get("submit"):
-                    await self._dispatch_single_key("Enter")
-        elif kind == "type":
+        elif kind in ("type_at", "type"):
+            if kind == "type_at":
+                await asyncio.gather(
+                    self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}),
+                    self.send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1}),
+                    self.send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1}),
+                )
             text = str(act.get("text", ""))
             if not await self._try_select_by_text(text):
                 if act.get("replace"):

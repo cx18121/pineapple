@@ -170,11 +170,6 @@ class MacDesktop:
         self._write_cmd("ABORT_STATUS")
         return json.loads(self._read_line())
 
-    def mouse_pos(self) -> tuple[int, int]:
-        self._write_cmd("MOUSE_POS")
-        d = json.loads(self._read_line())
-        return int(d["x"]), int(d["y"])
-
     def capture_rgb(self) -> tuple[np.ndarray, int, float]:
         t0 = time.perf_counter()
         self._write_cmd("FRAME")
@@ -207,9 +202,7 @@ class MacDesktop:
             self._read_line()
             moved_to = (lx, ly)
         elif kind == "triple_click":
-            self._write_cmd(f"DOUBLE_CLICK {lx} {ly}")
-            self._read_line()
-            self._write_cmd(f"CLICK {lx} {ly}")
+            self._write_cmd(f"TRIPLE_CLICK {lx} {ly}")
             self._read_line()
             moved_to = (lx, ly)
         elif kind == "right_click":
@@ -225,20 +218,15 @@ class MacDesktop:
             self._write_cmd(f"DRAG {lx} {ly} {ex} {ey}")
             self._read_line()
             moved_to = (ex, ey)
-        elif kind == "type_at":
+        elif kind in ("type_at", "type"):
             b64 = base64.b64encode(str(act.get("text", "")).encode("utf-8")).decode("ascii")
-            cmd = "TYPE_REPLACE" if act.get("replace") else "TYPE"
-            self._write_cmd(f"{cmd} {lx} {ly} {b64}")
-            self._read_line()
-            if act.get("submit"):
-                time.sleep(0.06)
-                self._write_cmd("KEY enter")
-                self._read_line()
-            moved_to = (lx, ly)
-        elif kind == "type":
-            b64 = base64.b64encode(str(act.get("text", "")).encode("utf-8")).decode("ascii")
-            cmd = "TYPE_RAW_REPLACE" if act.get("replace") else "TYPE_RAW"
-            self._write_cmd(f"{cmd} {b64}")
+            if kind == "type_at":
+                cmd = "TYPE_REPLACE" if act.get("replace") else "TYPE"
+                self._write_cmd(f"{cmd} {lx} {ly} {b64}")
+                moved_to = (lx, ly)
+            else:
+                cmd = "TYPE_RAW_REPLACE" if act.get("replace") else "TYPE_RAW"
+                self._write_cmd(f"{cmd} {b64}")
             self._read_line()
             if act.get("submit"):
                 time.sleep(0.06)

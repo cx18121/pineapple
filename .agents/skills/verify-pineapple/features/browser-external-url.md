@@ -30,5 +30,5 @@ Preconditions:
 ## Gotchas
 
 - `MockTargetBackend` cannot drive `https://humanbenchmark.com/tests/aim` (there is no `#ef4444` red button). Report `--task url` / `run-aim` as `verified-unreachable` due to unmet live `vllm` GPU precondition when only `mock` is available.
-- Never use `--action-format compact` with stateful `S2` `<think>` on open-ended multi-app workflows: omitting Qwen's native `computer_use` tool schema degrades `<think>` planning. Use `--action-format tool` for stateful S1/S2 and `--action-format compact --stateless` for fast S1 target clicking.
+- Use `--action-format compact` for standard stateful S1/S2 runs (constant KV prefix + `;`-chained actions) and pass `--action-format tool` explicitly when exercising Qwen's native XML `computer_use` tool schema.
 - Public website availability or ad-layout changes on `humanbenchmark.com` can shift non-target pixels; if `aim_trainer_final.jpg` shows an interstitial or consent banner instead of the score, report the external page state rather than weakening assertions.

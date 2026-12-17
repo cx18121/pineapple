@@ -1,57 +1,69 @@
 # Pineapple
 
-Open-weight streaming computer-use and browser-use runtime built around embedded vLLM V1 (`AsyncLLM`), binary `32x32` tile-delta streaming (`PNAP`), a zero-retrain orthogonal compact action DSL, and native headless Chromium CDP + macOS (`ScreenCaptureKit` / `CGEvent`) clients.
+Pineapple is an open-weight streaming runtime for live browser and macOS computer use. It pairs a binary tile-delta WebSocket server with an embedded vLLM V1 engine and runs unmodified vision-language models such as `nvidia/Qwen3.8-27B-NVFP4` without fine-tuning.
 
-## Architecture
+## How It Works
 
-- **Binary tile-delta transport (`src/pineapple/protocol.py`, `src/pineapple/server.py`):** Streams `32x32` dirty-tile deltas (`PNAP` v1) over WebSocket with zero-traffic idle suppression, `16x16` visual-state tracking (`VisualStateTracker`), and mid-turn `MSG_INTERRUPT` preemption.
-- **Embedded in-process vLLM V1 engine (`src/pineapple/engine.py`):** Runs `AsyncLLM` directly inside `PineappleServer` (`--backend vllm-inproc`) using `Renderer.render_cmpl_async()`, per-image `multi_modal_uuids`, `48K` context rollover, single-model Qwen3.8 S1/S2 adaptive escalation on a constant KV prefix, and `DFlash2` (`k=7`) speculative decoding.
-- **Verified native vLLM `0.36` `sm_120` defaults (`EngineConfig`):**
-  - Enabled by default: `cudagraph_mm_encoder=True` (`[64, 128, 256, 512, 1024]`), `max_prefill_cudagraph_capture_tokens=2048`, `dflash_attention_backend="FLASH_ATTN"` + `dflash_kv_cache_dtype="auto"`, `enable_qk_norm_rope_fusion=True`, `limit_mm_per_prompt={"video": 0}`, `prefix_caching_hash_algo="sha256"`.
-  - Disabled by default after `c=8` ablation: `mm_tensor_ipc="torch_shm"` (`-18.5%` `c=8` throughput) and `use_replayssm=True` (`+54%` `c=8` TTFT from Triton fallback and `2048`-token block bump).
-  - Pairs with [`cx18121/vllm@1824f14`](https://github.com/cx18121/vllm) to enable `--prefix-match-unit 64` inside `DFlashSlidingWindowManager` (`92.4%` prefix cache hit rate vs `1,664`-token blocks).
-- **Zero-retrain orthogonal compact action DSL (`src/pineapple/backend.py`):**
-  - Runs directly on unmodified `nvidia/Qwen3.8-27B-NVFP4` with no LoRA fine-tuning or re-quantization required when adding/editing actions or upgrading models.
-  - Pointer (global `x,y` on `0..1000`, or `@r:x,y` / `@0:x,y` when `--pframe-mode multiregion` is enabled): `click`, `dbl`, `triple`, `rclick`, `hover`, `drag`, `scroll(x,y,"up"|"down"|"left"|"right",n)`.
-  - Keyboard & control: `type("text",enter=0,clear=0)`, `key("combo")`, `wait(sec)`, `done("result")`, `fail("reason")`, plus environment verbs `goto("url")`, `back()` (browser) and `app("Name")` (macOS).
-  - Supports `;`-separated compound chaining (`1..4` deterministic actions per turn).
-- **Opt-in Multi-Region P-frames (`src/pineapple/pframe.py`):** Clusters dirty tiles into `1..3` padded crops (`--pframe-mode multiregion --pframe-min-crop-px 448`), reaching `54–61 ms` TTFT and `100%` zero-shot crop box-hit accuracy for higher multi-tenant KV density.
-- **Adaptive dual-resolution S1 / S2 & verb-only entropy (`src/pineapple/engine.py`, `src/pineapple/backend.py`):** S1 full-frame turns default to `960×544` (`510` visual tokens, fitting strictly inside the `512`-token ViT CUDA graph bucket; `--s1-width 768 --s1-height 448` drops reactive TTFT to `67.9 ms`), while S2 thinking turns automatically use full `1280×720` resolution. `token_entropy_stats()` excludes coordinate digits and quoted text so spatial jitter does not trigger false S2 turns.
-- **Clients (`src/pineapple/clients/`):**
-  - `browser.py`: Headless Chromium CDP `Page.startScreencast` ring buffer, honest main-frame navigation tracking, concurrent capture + `env_state` overlap, and overlay-only `document.getAnimations()` paint settling (`>= 4,000 px²` targets).
-  - `mac.py` + `mac_helper.swift`: Native macOS `ScreenCaptureKit`, `CGEvent`, `NSPasteboard`, and `OPEN_APP`.
+1. **Tile-delta streaming (`src/pineapple/protocol.py`, `src/pineapple/server.py`).** Clients stream `32x32` changed screen tiles over WebSocket (`PNAP` v1) instead of resending full screenshots on static frames. If the screen changes abruptly during inference, the client sends `MSG_INTERRUPT` to cancel the stale generation immediately.
+2. **Embedded vLLM V1 inference (`src/pineapple/engine.py`).** `pineapple serve --backend vllm-inproc` embeds `AsyncLLM` directly in the server process and uses `DFlash2` speculative decoding, vision-encoder CUDA graphs, and prefix caching on a constant conversation prefix.
+3. **Adaptive fast and slow loop (`src/pineapple/backend.py`, `src/pineapple/engine.py`).** Routine turns run in fast S1 mode (no thinking tokens) at `960x544` so they fit inside a `512`-token vision encoder graph. When the model is uncertain about which action verb to pick, repeats an action without visual progress, or revisits a prior screen state, the server automatically escalates to S2 thinking mode at full `1280x720` resolution.
+4. **Compact action syntax (`src/pineapple/backend.py`).** Actions use a single-line Python-call syntax on a normalized `0` to `1000` coordinate grid and support `;`-chained sequences of up to four deterministic actions per turn.
+   - Pointer: `click(x,y)`, `dbl(x,y)`, `triple(x,y)`, `rclick(x,y)`, `hover(x,y)`, `drag(x1,y1,x2,y2)`, `scroll(x,y,"up"|"down"|"left"|"right",n)`
+   - Keyboard and control: `type("text",enter=0,clear=0)`, `key("combo")`, `wait(sec)`, `done("result")`, `fail("reason")`
+   - Environment fast paths: `goto("url")` and `back()` in the browser client, `app("Name")` on macOS
+   - Optional P-frame mode (`--pframe-mode multiregion`) sends `1` to `3` changed region crops and addresses crop-local coordinates with `@r:x,y` or full-screen coordinates with `@0:x,y`.
+5. **Clients (`src/pineapple/clients/`).**
+   - `browser.py` drives headless Chromium over CDP using `Page.startScreencast`, main-frame navigation tracking, and animation-aware capture settling.
+   - `mac.py` and `mac_helper.swift` drive the native macOS desktop using `ScreenCaptureKit`, `CGEvent`, and app activation by name.
 
-## Benchmarks (1x 96 GB RTX PRO 6000 Blackwell, Unmodified `nvidia/Qwen3.8-27B-NVFP4`)
+## Benchmarks
 
-| Workload | Result | Latency / Wall Clock | Notes |
-|---|---|---|---|
-| `moving_target` (`960×544`, 25 rounds, WAN) | `25/25` hits (`0` misses) | `5.43 s` (`273.5/min`), `216.3 ms` p50 WAN (`164.3 ms` GPU) | `83.2 ms` TTFT + `81.1 ms` decode |
-| `moving_target` (`768×448`, 25 rounds, WAN) | `25/25` hits (`0` misses) | `5.62 s` (`263.3/min`), `192.6 ms` p50 WAN (`148.7 ms` GPU, `157.8 ms` min) | `67.9 ms` TTFT + `80.9 ms` decode |
-| `shadcn_tasks` (live) | PASS | `2.51 s` (`6` steps, `0` S2) | `78.1 ms` TTFT, `6.8x` vs initial `17.07 s` |
-| `saucedemo` (live) | PASS | `13.84 s` (`27` steps, `7` S2) | Full login, sort, cart, checkout |
-| `github_issues` (live) | PASS | `4.39 s` (`6` steps, `0` S2) | `-59.7%` vs `10.89 s` (`78.7 ms` TTFT) |
-| `books_mystery` (live) | PASS | `1.50 s` (`5` steps, `0` S2) | `-38.7%` vs `2.45 s` (`76.0 ms` TTFT) |
-| `wiki_blackwell` (live) | PASS | `1.02 s` (`3` steps, `0` S2) | `74.3 ms` TTFT, `Blackwell dies` table |
-| **5 Live Websites Total** | **`5/5` PASS** | **`23.26 s` total** | Down `57.3%` vs Lever 1 (`54.52 s`) |
-| `17`-verb zero-shot compliance | `17/17` (`100%`) | — | Includes 4-step chain + unseen verb |
+Measured on one 96 GB RTX PRO 6000 Blackwell GPU (`g7e.2xlarge`, `us-east-1`) serving unmodified `nvidia/Qwen3.8-27B-NVFP4` with `incoai/Qwen3.8-27B-DFlash2`, driven from a Mac client over the public internet (`~30 ms` round-trip latency).
+
+| Task | Outcome | Wall Clock | Median TTFT | Notes |
+|---|---|---:|---:|---|
+| `moving_target` (`960x544`, 25 rounds) | `25/25` hits | `5.43 s` | `83.2 ms` | `216.3 ms` WAN reaction (`164.3 ms` GPU), `273.5` clicks/min |
+| `moving_target` (`768x448`, 25 rounds) | `25/25` hits | `5.62 s` | `67.9 ms` | `192.6 ms` WAN reaction (`148.7 ms` GPU), `263.3` clicks/min |
+| `shadcn/ui` Tasks filter | Pass | `2.51 s` | `78.1 ms` | `6` steps (`0` S2) |
+| SauceDemo full checkout | Pass | `13.84 s` | `110.5 ms` | `27` steps (`7` S2) |
+| GitHub `vllm` bug issues | Pass | `4.39 s` | `78.7 ms` | `6` steps (`0` S2) |
+| Books to Scrape 5-star Mystery | Pass | `1.50 s` | `76.0 ms` | `5` steps (`0` S2) |
+| Wikipedia Blackwell specs | Pass | `1.02 s` | `74.3 ms` | `3` steps (`0` S2) |
+| **All 5 live websites** | **`5/5` pass** | **`23.26 s`** | — | `960x544` S1 with `1280x720` S2 escalation (`19.04 s` at `768x448` S1) |
 
 ## Quickstart
 
+### Prerequisites
+
+- Python `3.12+` and `uv`
+- Local Chromium or Chrome for `pineapple browser`
+- Linux CUDA GPU host with vLLM V1 (`0.36+`) for `pineapple serve --backend vllm-inproc` (or any OpenAI-compatible vLLM server for `--backend vllm`)
+- On macOS, grant Screen Recording and Accessibility permissions to your terminal for `pineapple mac`
+
+### Install and test
+
 ```bash
-# Install and run offline unit + headless Chromium tests
 uv sync
 uv run pytest -v
+```
 
-# Start in-process vLLM server (on CUDA GPU host with vLLM 0.36+)
+### Run the server (GPU host)
+
+```bash
 uv run pineapple serve \
   --host 0.0.0.0 --port 8765 \
   --backend vllm-inproc \
   --model nvidia/Qwen3.8-27B-NVFP4 \
   --spec-mode dflash2 \
-  --prefix-match-unit 64 \
   --max-model-len 32768
+```
 
-# Run headless Chromium browser client
+For faster reactive benchmarks, pass `--s1-width 768 --s1-height 448`. To target an external vLLM HTTP server instead of embedding vLLM in process, pass `--backend vllm --vllm-url http://127.0.0.1:8000`.
+
+### Run the browser client
+
+```bash
+# Local moving-target reaction benchmark
 uv run pineapple browser \
   --server-url ws://<gpu-host>:8765 \
   --task moving_target \
@@ -59,9 +71,22 @@ uv run pineapple browser \
   --stateless \
   --rounds 25
 
-# Run native macOS desktop client
+# Live external website
+uv run pineapple browser \
+  --server-url ws://<gpu-host>:8765 \
+  --task url \
+  --url https://ui.shadcn.com/examples/tasks \
+  --action-format compact \
+  --instruction "Filter Status to In Progress and Priority to High, close any open menu, then call done()."
+```
+
+### Run the macOS desktop client
+
+```bash
 uv run pineapple mac \
   --server-url ws://<gpu-host>:8765 \
   --action-format compact \
-  --task "Open Notes and create a new note titled Demo"
+  --task "Open Notes, create a new note with Cmd+N, type Hello Pineapple, then call done()."
 ```
+
+Press `Cmd+Shift+.` at any time to abort a live macOS run.

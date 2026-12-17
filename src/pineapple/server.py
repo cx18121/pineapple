@@ -73,6 +73,13 @@ class PineappleServer:
                     if stop_event.is_set():
                         break
                     continue
+                except Exception as exc:
+                    stop_event.set()
+                    try:
+                        await ws.close(code=1011, reason=f"backend error: {exc}"[:120])
+                    except Exception:
+                        pass
+                    break
                 finally:
                     active_step = None
                 if not stop_event.is_set():
@@ -151,40 +158,41 @@ async def run_server(host: str, port: int, backend: SessionBackend) -> None:
 
 
 def main() -> None:
+    dflt = EngineConfig()
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--backend", choices=["vllm", "vllm-inproc", "mock"], default="vllm")
     parser.add_argument("--vllm-url", default="http://127.0.0.1:8000")
-    parser.add_argument("--model", default="nvidia/Qwen3.8-27B-NVFP4")
+    parser.add_argument("--model", default=dflt.model)
     parser.add_argument("--s1-vllm-url", default=None)
     parser.add_argument("--s1-model", default=None)
-    parser.add_argument("--s1-entropy-threshold", type=float, default=0.85)
-    parser.add_argument("--reasoning-effort", choices=["low", "medium", "xhigh"], default="low")
-    parser.add_argument("--spec-mode", choices=["dflash2", "mtp", "none"], default="dflash2")
-    parser.add_argument("--dflash-model", default=DEFAULT_DFLASH_MODEL)
-    parser.add_argument("--max-model-len", type=int, default=65536)
-    parser.add_argument("--gpu-memory-utilization", type=float, default=0.90)
-    parser.add_argument("--max-num-seqs", type=int, default=16)
-    parser.add_argument("--prefix-match-unit", type=int, default=None)
+    parser.add_argument("--s1-entropy-threshold", type=float, default=dflt.s1_entropy_threshold)
+    parser.add_argument("--reasoning-effort", choices=["low", "medium", "xhigh"], default=dflt.reasoning_effort)
+    parser.add_argument("--spec-mode", choices=["dflash2", "mtp", "none"], default=dflt.spec_mode)
+    parser.add_argument("--dflash-model", default=dflt.dflash_model)
+    parser.add_argument("--max-model-len", type=int, default=dflt.max_model_len)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=dflt.gpu_memory_utilization)
+    parser.add_argument("--max-num-seqs", type=int, default=dflt.max_num_seqs)
+    parser.add_argument("--prefix-match-unit", type=int, default=dflt.prefix_match_unit)
     parser.add_argument("--mamba-shared-prefix-checkpoint", action="store_true")
-    parser.add_argument("--pframe-mode", choices=["off", "multiregion"], default="off")
-    parser.add_argument("--pframe-min-crop-px", type=int, default=448)
-    parser.add_argument("--pframe-upscale", type=float, default=1.0)
+    parser.add_argument("--pframe-mode", choices=["off", "multiregion"], default=dflt.pframe_mode)
+    parser.add_argument("--pframe-min-crop-px", type=int, default=dflt.pframe_min_crop_px)
+    parser.add_argument("--pframe-upscale", type=float, default=dflt.pframe_upscale)
     parser.add_argument("--pframe-include-bounds", action="store_true")
-    parser.add_argument("--pframe-max-area-ratio", type=float, default=0.45)
-    parser.add_argument("--s1-width", type=int, default=960)
-    parser.add_argument("--s1-height", type=int, default=544)
-    parser.add_argument("--stateless-regex", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--lora-path", default="")
-    parser.add_argument("--cudagraph-mm-encoder", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--pframe-max-area-ratio", type=float, default=dflt.pframe_max_area_ratio)
+    parser.add_argument("--s1-width", type=int, default=dflt.s1_image_width or 0)
+    parser.add_argument("--s1-height", type=int, default=dflt.s1_image_height or 0)
+    parser.add_argument("--stateless-regex", action=argparse.BooleanOptionalAction, default=dflt.use_stateless_regex)
+    parser.add_argument("--lora-path", default=dflt.lora_path)
+    parser.add_argument("--cudagraph-mm-encoder", action=argparse.BooleanOptionalAction, default=dflt.cudagraph_mm_encoder)
     parser.add_argument("--compile-mm-encoder", action="store_true")
-    parser.add_argument("--max-prefill-cudagraph-tokens", type=int, default=2048)
-    parser.add_argument("--dflash-attn-backend", default="FLASH_ATTN")
-    parser.add_argument("--dflash-kv-dtype", default="auto")
+    parser.add_argument("--max-prefill-cudagraph-tokens", type=int, default=dflt.max_prefill_cudagraph_capture_tokens)
+    parser.add_argument("--dflash-attn-backend", default=dflt.dflash_attention_backend)
+    parser.add_argument("--dflash-kv-dtype", default=dflt.dflash_kv_cache_dtype)
     parser.add_argument("--use-replayssm", action="store_true")
-    parser.add_argument("--qk-norm-rope-fusion", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--mm-tensor-ipc", default=None)
+    parser.add_argument("--qk-norm-rope-fusion", action=argparse.BooleanOptionalAction, default=dflt.enable_qk_norm_rope_fusion)
+    parser.add_argument("--mm-tensor-ipc", default=dflt.mm_tensor_ipc)
     args = parser.parse_args()
 
     backend: SessionBackend

@@ -206,7 +206,6 @@ class VisualStateTracker:
         self.max_peak_delta = max_peak_delta
         self.window = window
         self.history: list[tuple[np.ndarray, str]] = []
-        self.last_step_changed_frac: float = 1.0
 
     @staticmethod
     def _norm_env(env_state: str) -> str:
@@ -236,14 +235,8 @@ class VisualStateTracker:
     def is_stagnant(self, obs: tuple[np.ndarray, str]) -> bool:
         return bool(self.history) and self._same_state(obs, self.history[-1])
 
-    def commit(self, obs: tuple[np.ndarray, str], step_changed: float) -> None:
-        self.last_step_changed_frac = step_changed
+    def commit(self, obs: tuple[np.ndarray, str], step_changed: float = 0.0) -> None:
         self.history.append(obs)
-
-    def observe(self, rgb: np.ndarray, env_state: str = "") -> int:
-        revisits, step_changed, obs = self.peek(rgb, env_state=env_state)
-        self.commit(obs, step_changed)
-        return revisits
 
 
 def decode_full_frame(packet: FullFramePacket) -> np.ndarray:

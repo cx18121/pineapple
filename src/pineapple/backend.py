@@ -329,20 +329,6 @@ def _parse_single_compact(
     s = seg.strip()
     if not s:
         return None
-    m = re.match(r"^(rc|rdbl|rtriple|rrclick|rhover)\(\s*(\d{1,2})\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)$", s)
-    if m:
-        verb_map = {
-            "rc": "left_click",
-            "rdbl": "double_click",
-            "rtriple": "triple_click",
-            "rrclick": "right_click",
-            "rhover": "hover",
-        }
-        verb = verb_map[m.group(1)]
-        px, py, nx, ny, _ = resolve_region_coordinate(
-            [int(m.group(2)), float(m.group(3)), float(m.group(4))], regions, width, height
-        )
-        return ActionResult(frame_id=frame_id, action=verb, x=px, y=py, norm_x=nx, norm_y=ny)
     m = re.match(rf"^(click|dbl|double_click|triple|triple_click|rclick|right_click|hover)\(\s*{_PT_RE}\s*\)$", s)
     if m:
         verb_map = {
@@ -393,9 +379,10 @@ def _parse_single_compact(
         sub = bool(re.search(r"(?:enter|submit)\s*=\s*(1|true)", flags, re.I))
         rep = bool(re.search(r"(?:clear|replace)\s*=\s*(1|true)", flags, re.I))
         return ActionResult(frame_id=frame_id, action="type", text=txt, submit=sub, replace=rep)
-    m = re.match(r"""^key\(\s*["']?([A-Za-z0-9_+\- ]+)["']?\s*\)$""", s)
+    m = re.match(r"""^key\(\s*["']([^"'\r\n]+)["']\s*\)$""", s) or re.match(r"""^key\(\s*([A-Za-z0-9_+\-.,/\[\] ]+)\s*\)$""", s)
     if m:
-        return ActionResult(frame_id=frame_id, action="key", key=m.group(1).strip())
+        norm_key = re.sub(r"\s*\+\s*", "+", m.group(1).strip())
+        return ActionResult(frame_id=frame_id, action="key", key=norm_key)
     m = re.match(rf"""^scroll\(\s*{_PT_RE}\s*,\s*["']?(up|down|left|right)["']?(?:\s*,\s*(\d+(?:\.\d+)?))?\s*\)$""", s, re.I)
     if m:
         px, py, nx, ny = _resolve_point_groups(
@@ -774,11 +761,9 @@ def commit_and_build_action(
     compact: bool,
     use_xml_jump: bool,
     use_thinking: bool,
-    use_s1_model: bool,
     rollover_due: bool,
     env_prefix: str,
     pending_user_msg: dict[str, Any] | None,
-    pending_image: Image.Image | None,
     content: str,
     reasoning: str,
     tool_accum: dict[int, dict[str, Any]],
@@ -809,10 +794,6 @@ def commit_and_build_action(
                 )
                 if pending_images:
                     sess.images.extend(pending_images)
-                    if pending_image_uuids:
-                        sess.image_uuids.extend(pending_image_uuids)
-                elif pending_image is not None:
-                    sess.images.append(pending_image)
                     if pending_image_uuids:
                         sess.image_uuids.extend(pending_image_uuids)
                 assistant_msg: dict[str, Any] = {"role": "assistant", "content": content}
@@ -906,10 +887,6 @@ def commit_and_build_action(
             )
             if pending_images:
                 sess.images.extend(pending_images)
-                if pending_image_uuids:
-                    sess.image_uuids.extend(pending_image_uuids)
-            elif pending_image is not None:
-                sess.images.append(pending_image)
                 if pending_image_uuids:
                     sess.image_uuids.extend(pending_image_uuids)
             assistant_msg = {
@@ -1152,13 +1129,17 @@ class VLLMBackend:
         payload_messages = (
             [*request_messages, {"role": "assistant", "content": XML_TOOL_PREFILL}]
             if use_xml_jump
-            else request_messages
+            else (
+                [*request_messages, {"role": "assistant", "content": "\n</think>\n"}]
+                if (is_qwen and compact and not use_thinking)
+                else request_messages
+            )
         )
         stuck_level = max(revisits, eff_repeat)
         payload: dict[str, Any] = {
             "model": active_model,
             "messages": payload_messages,
-            "max_tokens": cfg.max_tokens_think if use_thinking else (32 if compact else cfg.max_tokens_act),
+            "max_tokens": cfg.max_tokens_think if use_thinking else (96 if compact else cfg.max_tokens_act),
             "temperature": 0.4 if stuck_level >= 2 else 0.0,
             "stream": True,
             "stream_options": {"include_usage": True},
@@ -1168,17 +1149,23 @@ class VLLMBackend:
             payload["top_logprobs"] = 5
         if is_qwen:
             ct_kwargs: dict[str, Any] = {
-                "enable_thinking": (use_thinking if compact else True),
+                "enable_thinking": True,
                 "preserve_thinking": True,
             }
-            if not compact and self.reasoning_effort:
+            if self.reasoning_effort:
                 ct_kwargs["reasoning_effort"] = self.reasoning_effort
             payload["chat_template_kwargs"] = ct_kwargs
         if stuck_level >= 2:
             payload["presence_penalty"] = 0.4
         if compact:
+            if is_qwen and not use_thinking:
+                payload["continue_final_message"] = True
+                payload["add_generation_prompt"] = False
             if not use_thinking:
-                payload["structured_outputs"] = {"regex": COMPACT_ACTION_REGEX}
+                payload["stop"] = [")", "\n"] if cfg.stateless_single_frame else ["\n"]
+                if cfg.stateless_single_frame:
+                    payload["include_stop_str_in_output"] = True
+                    payload["structured_outputs"] = {"regex": COMPACT_ACTION_REGEX}
         else:
             payload["tools"] = [build_computer_use_tool(cfg.os_hint)]
             if use_xml_jump:
@@ -1276,11 +1263,9 @@ class VLLMBackend:
             compact=compact,
             use_xml_jump=use_xml_jump,
             use_thinking=use_thinking,
-            use_s1_model=use_s1_model,
             rollover_due=rollover_due,
             env_prefix=env_prefix,
             pending_user_msg=pending_user_msg,
-            pending_image=None,
             content=content,
             reasoning=reasoning,
             tool_accum=tool_accum,

@@ -84,8 +84,10 @@ def test_tool_schema_and_action_parsing() -> None:
     assert at_click is not None and at_click.action == "left_click" and at_click.x == 1056 and at_click.y == 160
     at_global = parse_compact_action("click(@0:500,500)", 1280, 720, 9, regions=[reg1])
     assert at_global is not None and at_global.action == "left_click" and at_global.x == 640 and at_global.y == 360
-    rc_act = parse_compact_action("rc(1,500,500)", 1280, 720, 10, regions=[reg1])
-    assert rc_act is not None and rc_act.action == "left_click" and rc_act.x == 1056 and rc_act.y == 160
+    spaced_key = parse_compact_action('key("cmd + n")', 1280, 720, 10)
+    assert spaced_key is not None and spaced_key.action == "key" and spaced_key.key == "cmd+n"
+    punct_key = parse_compact_action('key("cmd+,")', 1280, 720, 10)
+    assert punct_key is not None and punct_key.action == "key" and punct_key.key == "cmd+,"
     tr_act = parse_compact_action("triple(@1:500,500)", 1280, 720, 11, regions=[reg1])
     assert tr_act is not None and tr_act.action == "triple_click" and tr_act.x == 1056 and tr_act.y == 160
     dg_act = parse_compact_action("drag(@1:0,500, @0:500,500)", 1280, 720, 12, regions=[reg1])
@@ -360,5 +362,76 @@ def test_server_mid_turn_preemption_leaves_atomic_history() -> None:
                 assert len(sess.state_tracker.history) == 1
         await backend.close()
         http_srv.shutdown()
+
+    asyncio.run(run())
+
+
+def test_server_worker_exception_closes_socket_fast() -> None:
+    class _BoomBackend:
+        def open_session(self, session_id: str, config: SessionConfig) -> None:
+            pass
+
+        async def step(self, session_id: str, canvas_rgb: np.ndarray, frame_id: int, force_thinking: bool = False, env_state: str = ""):
+            raise RuntimeError("simulated backend 500")
+
+        def close_session(self, session_id: str) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+    async def run() -> None:
+        ws_port = _free_port()
+        srv = PineappleServer(_BoomBackend())
+        async with websockets.serve(srv.handle_client, "127.0.0.1", ws_port, max_size=32 * 1024 * 1024):
+            async with websockets.connect(f"ws://127.0.0.1:{ws_port}", max_size=32 * 1024 * 1024) as ws:
+                await ws.send(pack_json_msg(MSG_OPEN, {"width": 128, "height": 128, "tile_size": 32, "instruction": "Click"}))
+                mt, _ = unpack_msg(bytes(await ws.recv()))
+                assert mt == MSG_READY
+                f0 = np.zeros((128, 128, 3), dtype=np.uint8)
+                pkt0, _ = pack_frame(0, True, f0, [], np.zeros((0, 32, 32, 3), dtype=np.uint8), 1.0, tile_size=32)
+                await ws.send(pkt0)
+                closed = False
+                try:
+                    await asyncio.wait_for(ws.recv(), timeout=2.0)
+                except websockets.exceptions.ConnectionClosed as exc:
+                    closed = exc.rcvd is not None and exc.rcvd.code == 1011
+                assert closed
+
+    asyncio.run(run())
+
+
+def test_http_vllm_backend_compact_stateful_parity() -> None:
+    seen: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            seen.append(json.loads(self.rfile.read(length)))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            body = 'data: {"choices":[{"delta":{"content":"click(500,300); key(\\"Enter\\")"}}]}\n\ndata: [DONE]\n\n'
+            self.wfile.write(body.encode("utf-8"))
+
+    port = _free_port()
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    async def run() -> None:
+        be = VLLMBackend(base_url=f"http://127.0.0.1:{port}", model="nvidia/Qwen3.8-27B-NVFP4")
+        be.open_session("c", SessionConfig(width=1280, height=720, instruction="Click", action_format="compact"))
+        res = await be.step("c", np.zeros((128, 128, 3), dtype=np.uint8), 0)
+        assert res.action == "left_click" and len(res.extra_actions) == 1
+        req = seen[0]
+        assert req["max_tokens"] == 96
+        assert "structured_outputs" not in req
+        assert req["chat_template_kwargs"]["enable_thinking"] is True
+        assert req["messages"][-1] == {"role": "assistant", "content": "\n</think>\n"}
+        await be.close()
+        srv.shutdown()
 
     asyncio.run(run())

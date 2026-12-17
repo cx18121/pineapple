@@ -271,6 +271,41 @@ class InProcVLLMBackend:
             return engine_input
         return prompt_input
 
+    async def _generate_once(
+        self,
+        prompt_str: str,
+        request_images: list[Image.Image],
+        request_uuids: list[str],
+        sampling_params: Any,
+        req_id: str,
+    ) -> tuple[Any, float | None]:
+        prompt_input: dict[str, Any] = {
+            "prompt": prompt_str,
+            "multi_modal_data": {"image": request_images},
+        }
+        if self.config.use_mm_uuids and request_uuids:
+            prompt_input["multi_modal_uuids"] = {"image": request_uuids}
+        gen_kwargs: dict[str, Any] = {"request_id": req_id}
+        if self._lora_request is not None:
+            gen_kwargs["lora_request"] = self._lora_request
+        first_tok_at: float | None = None
+        final_out: Any = None
+        try:
+            engine_input = await self._prepare_engine_input(prompt_input)
+            async for out in self._engine.generate(engine_input, sampling_params, **gen_kwargs):
+                final_out = out
+                outs = getattr(out, "outputs", None)
+                if outs and (getattr(outs[0], "text", "") or getattr(outs[0], "token_ids", None)):
+                    if first_tok_at is None:
+                        first_tok_at = time.perf_counter()
+        except asyncio.CancelledError:
+            if hasattr(self._engine, "abort"):
+                ab = self._engine.abort(req_id)
+                if inspect.isawaitable(ab):
+                    await ab
+            raise
+        return final_out, first_tok_at
+
     def _make_sampling_params(
         self,
         max_tokens: int,
@@ -497,43 +532,11 @@ class InProcVLLMBackend:
             include_stop_str_in_output=include_stop,
         )
 
-        prompt_input: dict[str, Any] = {
-            "prompt": prompt_str,
-            "multi_modal_data": {"image": request_images},
-        }
-        if self.config.use_mm_uuids and request_uuids:
-            prompt_input["multi_modal_uuids"] = {"image": request_uuids}
         req_id = f"{session_id}_{frame_id}_{uuid.uuid4().hex[:8]}"
         req_t0 = time.perf_counter()
-        first_tok_at: float | None = None
-        final_out: Any = None
-
-        try:
-            gen_kwargs: dict[str, Any] = {"request_id": req_id}
-            if self._lora_request is not None:
-                gen_kwargs["lora_request"] = self._lora_request
-            engine_input = await self._prepare_engine_input(prompt_input)
-            async for out in self._engine.generate(engine_input, sampling_params, **gen_kwargs):
-                final_out = out
-                outs = getattr(out, "outputs", None)
-                if outs and (getattr(outs[0], "text", "") or getattr(outs[0], "token_ids", None)):
-                    if first_tok_at is None:
-                        first_tok_at = time.perf_counter()
-        except asyncio.CancelledError:
-            if hasattr(self._engine, "abort"):
-                ab = self._engine.abort(req_id)
-                if inspect.isawaitable(ab):
-                    await ab
-            raise
-
-        t_end = time.perf_counter()
-        sess.state_tracker.commit(obs_grid, step_changed)
-        if not cfg.stateless_single_frame:
-            sess.pending_error = ""
-
-        ttft_ms = ((first_tok_at - req_t0) * 1000.0) if first_tok_at is not None else ((t_end - req_t0) * 1000.0)
-        decode_ms = max(0.0, (t_end - req_t0) * 1000.0 - ttft_ms)
-        server_ms = (t_end - t_start) * 1000.0
+        final_out, first_tok_at = await self._generate_once(
+            prompt_str, request_images, request_uuids, sampling_params, req_id
+        )
 
         prompt_tokens = len(getattr(final_out, "prompt_token_ids", None) or [])
         cached_tokens = int(getattr(final_out, "num_cached_tokens", 0) or 0)
@@ -542,19 +545,12 @@ class InProcVLLMBackend:
         completion_tokens = len(getattr(comp, "token_ids", None) or [])
         logprob_items = _extract_vllm_logprobs(getattr(comp, "logprobs", None))
         action_entropy, min_top1_prob = token_entropy_stats(logprob_items)
-        sess.last_entropy = 0.0 if use_thinking else action_entropy
 
         prompt_opened_think = prompt_str.rstrip().endswith("<think>")
         if use_xml_jump:
             reasoning, content = "", raw_text.strip()
         elif prompt_opened_think and "</think>" not in raw_text:
             reasoning = raw_text.strip()
-            cont_prompt: dict[str, Any] = {
-                "prompt": f"{prompt_str}{raw_text}\n</think>\n",
-                "multi_modal_data": {"image": request_images},
-            }
-            if self.config.use_mm_uuids and request_uuids:
-                cont_prompt["multi_modal_uuids"] = {"image": request_uuids}
             cont_params = self._make_sampling_params(
                 max_tokens=(96 if compact else cfg.max_tokens_act),
                 temperature=0.0,
@@ -564,21 +560,28 @@ class InProcVLLMBackend:
                 regex=None,
             )
             cont_req_id = f"{session_id}_{frame_id}_bf_{uuid.uuid4().hex[:6]}"
-            cont_out: Any = None
-            cont_kwargs: dict[str, Any] = {"request_id": cont_req_id}
-            if self._lora_request is not None:
-                cont_kwargs["lora_request"] = self._lora_request
-            cont_input = await self._prepare_engine_input(cont_prompt)
-            async for out in self._engine.generate(cont_input, cont_params, **cont_kwargs):
-                cont_out = out
+            cont_out, _ = await self._generate_once(
+                f"{prompt_str}{raw_text}\n</think>\n",
+                request_images,
+                request_uuids,
+                cont_params,
+                cont_req_id,
+            )
             cont_comp = cont_out.outputs[0] if (cont_out is not None and getattr(cont_out, "outputs", None)) else None
             content = str(getattr(cont_comp, "text", "") or "").strip()
             completion_tokens += len(getattr(cont_comp, "token_ids", None) or [])
-            t_end = time.perf_counter()
-            decode_ms = max(0.0, (t_end - req_t0) * 1000.0 - ttft_ms)
-            server_ms = (t_end - t_start) * 1000.0
         else:
             reasoning, content = split_think_and_content(raw_text, prompt_opened_think=prompt_opened_think)
+
+        t_end = time.perf_counter()
+        sess.state_tracker.commit(obs_grid, step_changed)
+        sess.last_entropy = 0.0 if use_thinking else action_entropy
+        if not cfg.stateless_single_frame:
+            sess.pending_error = ""
+
+        ttft_ms = ((first_tok_at - req_t0) * 1000.0) if first_tok_at is not None else ((t_end - req_t0) * 1000.0)
+        decode_ms = max(0.0, (t_end - req_t0) * 1000.0 - ttft_ms)
+        server_ms = (t_end - t_start) * 1000.0
 
         telemetry: dict[str, Any] = {
             "server_ms": server_ms,
@@ -602,11 +605,9 @@ class InProcVLLMBackend:
             compact=compact,
             use_xml_jump=use_xml_jump,
             use_thinking=use_thinking,
-            use_s1_model=False,
             rollover_due=rollover_due,
             env_prefix=env_prefix,
             pending_user_msg=pending_user_msg,
-            pending_image=None,
             pending_images=(None if cfg.stateless_single_frame else step_images),
             pending_image_uuids=(None if cfg.stateless_single_frame else step_uuids),
             active_regions=active_regions,
