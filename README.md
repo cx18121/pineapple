@@ -4,29 +4,15 @@ Low-latency streaming runtime for live browser and macOS computer use, built on 
 
 ## Optimizations
 
-### Inference
+Embedding vLLM V1 `AsyncLLM` inside the WebSocket server removes HTTP and JPEG serialization and feeds images through `Renderer.render_cmpl_async()` with per-image `multi_modal_uuids`. On Blackwell, `cudagraph_mm_encoder`, `max_prefill_cudagraph_capture_tokens=2048` (lifting the `512`-token eager cap), QK-norm + RoPE fusion, and `DFlash2` (`k=7`) on `FLASH_ATTN` keep vision, prefill, and in-place draft decode inside CUDA graphs. Keeping fast and thinking turns on the same Qwen prompt prefix preserves KV cache across mode switches, and [`cx18121/vllm` (`dflash-prefix-match-unit`)](https://github.com/cx18121/vllm/tree/dflash-prefix-match-unit) adds optional `--prefix-match-unit 64` caching (down from `1,664`-token blocks).
 
-Embedding vLLM V1 `AsyncLLM` inside the WebSocket server removes HTTP and JPEG serialization between screen capture and model execution. Images pass directly through `Renderer.render_cmpl_async()` with per-image `multi_modal_uuids`.
+Routine turns (S1, no thinking) run at `960x544` (`510` vision tokens) or `768x448` (`336` tokens), escalating to full `1280x720` thinking turns (S2) only on verb uncertainty (ignoring coordinate-digit jitter), stagnant repeats, or state revisits. Truncated S2 thoughts finish via a prefix-cached `\n</think>\n` continuation. Actions use single-line Python calls (`click(500,240); type("user"); key("Tab"); type("pass",enter=1)`) chaining up to `4` steps per turn, with optional `--pframe-mode multiregion` sending `1` to `3` changed-region crops (`@r:x,y` local or `@0:x,y` full screen) for multi-tenant KV density.
 
-On Blackwell GPUs, `cudagraph_mm_encoder` captures the vision encoder in CUDA graphs, `max_prefill_cudagraph_capture_tokens=2048` lifts the default `512`-token eager-prefill cap, and QK-norm plus RoPE fusion reduces kernel launches. Running `DFlash2` (`k=7`) on `FLASH_ATTN` avoids the eager FlashInfer metadata rebuild on SM120 by updating draft attention metadata in place inside CUDA graphs.
-
-Keeping fast and thinking turns on the same Qwen prompt prefix preserves the KV cache across mode switches. Passing `--prefix-match-unit 64` with [`cx18121/vllm` (`dflash-prefix-match-unit`)](https://github.com/cx18121/vllm/tree/dflash-prefix-match-unit) lowers multi-turn KV cache granularity from `1,664`-token blocks to `64` tokens.
-
-### Loop and actions
-
-Routine turns (S1, with no thinking tokens) downscale to `960x544` (`510` vision tokens, fitting inside the `512`-token vision graph) or `768x448` (`336` tokens). The server escalates to a full `1280x720` thinking turn (S2) only when action-verb entropy is high (ignoring coordinate-digit jitter), an action repeats without visual progress, or a prior screen state recurs. If an S2 thought hits its token cap before closing, a prefix-cached `\n</think>\n` continuation decodes the action directly.
-
-Actions use a single-line Python-call syntax (`click(500,240); type("user"); key("Tab"); type("pass",enter=1)`) that chains up to `4` deterministic steps per turn, cutting both decode tokens and client-server round-trips. An optional `--pframe-mode multiregion` mode sends `1` to `3` padded crops of changed regions (`@r:x,y` local to crop `r`, or `@0:x,y` on the latest full screen) to reduce KV cache growth under concurrency.
-
-### Streaming and clients
-
-Clients send `32x32` changed screen tiles over WebSocket, transmit zero bytes while the screen is static, and trigger `AsyncLLM.abort()` if the screen jumps mid-generation.
-
-Headless Chromium captures from a CDP `Page.startScreencast` stream, overlaps frame capture with DOM state queries, and waits for CSS transitions only when an element of at least `4,000 px²` is actively animating in `document.getAnimations()`. On macOS, a native Swift helper handles `ScreenCaptureKit` capture (`~3` to `4 ms`), direct `CGEvent` keystrokes for ASCII strings under `200` characters, and frontmost-app checks before executing chained shortcuts.
+Clients stream `32x32` dirty screen tiles over WebSocket, stay silent when idle, and call `AsyncLLM.abort()` if the screen jumps mid-generation. Headless Chromium reads CDP `Page.startScreencast`, overlaps capture with DOM state queries, and settles CSS animations only on animating elements `>= 4,000 px²`. macOS uses native Swift `ScreenCaptureKit` (`~3` to `4 ms` capture), direct `CGEvent` keystrokes for ASCII strings under `200` characters, and frontmost-app verification before chained shortcuts.
 
 ## Benchmarks
 
-Ran on a single 96 GB RTX PRO 6000 Blackwell GPU (`g7e.2xlarge`, `us-east-1`), `nvidia/Qwen3.8-27B-NVFP4` + `incoai/Qwen3.8-27B-DFlash2`, Mac client over public internet (`~30 ms` RTT):
+Ran `nvidia/Qwen3.8-27B-NVFP4` with `incoai/Qwen3.8-27B-DFlash2` on a single 96 GB RTX PRO 6000 Blackwell GPU (`g7e.2xlarge` in `us-east-1`), driven from a Mac client over the public internet (`~30 ms` RTT):
 
 | Benchmark                                                       | Result       |                  Stock vLLM |   With `--prefix-match-unit 64`* |
 | --------------------------------------------------------------- | ------------ | --------------------------: | -------------------------------: |
