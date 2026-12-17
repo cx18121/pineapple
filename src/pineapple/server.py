@@ -173,6 +173,9 @@ def main() -> None:
     parser.add_argument("--pframe-upscale", type=float, default=1.0)
     parser.add_argument("--pframe-include-bounds", action="store_true")
     parser.add_argument("--pframe-max-area-ratio", type=float, default=0.45)
+    parser.add_argument("--s1-width", type=int, default=960)
+    parser.add_argument("--s1-height", type=int, default=544)
+    parser.add_argument("--stateless-regex", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--lora-path", default="")
     parser.add_argument("--cudagraph-mm-encoder", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--compile-mm-encoder", action="store_true")
@@ -205,6 +208,9 @@ def main() -> None:
                 pframe_upscale=args.pframe_upscale,
                 pframe_include_bounds=args.pframe_include_bounds,
                 pframe_max_area_ratio=args.pframe_max_area_ratio,
+                s1_image_width=(args.s1_width if args.s1_width > 0 else None),
+                s1_image_height=(args.s1_height if args.s1_height > 0 else None),
+                use_stateless_regex=args.stateless_regex,
                 lora_path=args.lora_path,
                 cudagraph_mm_encoder=args.cudagraph_mm_encoder,
                 compile_mm_encoder=args.compile_mm_encoder,

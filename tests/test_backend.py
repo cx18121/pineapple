@@ -125,6 +125,38 @@ def test_tool_schema_and_action_parsing() -> None:
     assert fl_act is not None and fl_act.done is True and fl_act.status == "failure" and fl_act.result == "login captcha"
 
 
+def test_token_entropy_ignores_coordinate_digits_and_quoted_text() -> None:
+    import math
+    from pineapple.backend import token_entropy_stats
+
+    hi = [{"logprob": math.log(0.45)}, {"logprob": math.log(0.45)}, {"logprob": math.log(0.10)}]
+    lo = [{"logprob": math.log(0.99)}, {"logprob": math.log(0.01)}]
+    # Confident click verb + noisy coordinate digits + noisy done summary text -> low semantic entropy
+    items = [
+        {"token": "click", "top_logprobs": lo},
+        {"token": "(", "top_logprobs": hi},
+        {"token": "4", "top_logprobs": hi},
+        {"token": "9", "top_logprobs": hi},
+        {"token": "8", "top_logprobs": hi},
+        {"token": ",", "top_logprobs": hi},
+        {"token": "5", "top_logprobs": hi},
+        {"token": "0", "top_logprobs": hi},
+        {"token": "2", "top_logprobs": hi},
+        {"token": ")", "top_logprobs": hi},
+        {"token": ";", "top_logprobs": hi},
+        {"token": "done", "top_logprobs": lo},
+        {"token": '("', "top_logprobs": hi},
+        {"token": "Finished", "top_logprobs": hi},
+        {"token": '")', "top_logprobs": hi},
+    ]
+    h_low, p_hi = token_entropy_stats(items)
+    assert h_low < 0.15 and p_hi > 0.95
+
+    # Uncertain verb choice (click vs scroll) -> high semantic entropy still triggers S2
+    h_verb, _ = token_entropy_stats([{"token": "click", "top_logprobs": hi}, {"token": "(500,300)", "top_logprobs": lo}])
+    assert h_verb > 0.90
+
+
 def test_action_repeat_escalates_only_when_stagnant_or_looping() -> None:
     sess = _VLLMSession(
         config=SessionConfig(width=1280, height=720, instruction="Open filter and click row"),

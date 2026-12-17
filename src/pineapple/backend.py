@@ -157,7 +157,7 @@ class SessionConfig:
     os_hint: str = "browser"
     rollover_token_limit: int = 48_000
     max_tokens_act: int = 192
-    max_tokens_think: int = 1024
+    max_tokens_think: int = 512
 
 
 @dataclass(frozen=True)
@@ -969,13 +969,18 @@ def commit_and_build_action(
 def token_entropy_stats(logprob_items: list[dict[str, Any]]) -> tuple[float, float]:
     entropies: list[float] = []
     top1_probs: list[float] = []
-    prev_was_digit = False
+    in_quotes = False
     for item in logprob_items:
         tok = str(item.get("token", ""))
-        is_digit = tok.isdigit()
-        skip = is_digit and prev_was_digit
-        prev_was_digit = is_digit
-        if skip:
+        stripped = tok.strip()
+        if '"' in tok:
+            for ch in tok:
+                if ch == '"':
+                    in_quotes = not in_quotes
+            continue
+        if in_quotes:
+            continue
+        if not stripped or all(ch in "0123456789,()@:;.-+[]{} \t\r\n" for ch in stripped):
             continue
         top = item.get("top_logprobs") or []
         if not top:

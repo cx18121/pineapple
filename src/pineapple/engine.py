@@ -54,6 +54,9 @@ class EngineConfig:
     pframe_min_crop_px: int = 448
     pframe_upscale: float = 1.0
     pframe_include_bounds: bool = False
+    s1_image_width: int | None = 960
+    s1_image_height: int | None = 544
+    use_stateless_regex: bool = True
     lora_path: str = ""
     max_lora_rank: int = 32
     use_mm_uuids: bool = True
@@ -245,6 +248,17 @@ class InProcVLLMBackend:
             self._tokenizer = self._resolve_tokenizer()
         return self._tokenizer
 
+    def _resize_for_tier(self, img: Image.Image, *, use_thinking: bool) -> Image.Image:
+        if use_thinking:
+            return img
+        tw = self.config.s1_image_width
+        th = self.config.s1_image_height
+        if not tw or not th or tw <= 0 or th <= 0:
+            return img
+        if img.width <= tw and img.height <= th:
+            return img
+        return img.resize((tw, th), Image.Resampling.BILINEAR)
+
     async def _prepare_engine_input(self, prompt_input: dict[str, Any]) -> Any:
         renderer = getattr(self._engine, "renderer", None)
         if renderer is None:
@@ -265,6 +279,7 @@ class InProcVLLMBackend:
         want_logprobs: bool,
         stop: list[str] | None,
         regex: str | None,
+        include_stop_str_in_output: bool = False,
     ) -> Any:
         if self._sampling_cls is None:
             return _StubSamplingParams(
@@ -284,6 +299,8 @@ class InProcVLLMBackend:
             kwargs["logprobs"] = 5
         if stop:
             kwargs["stop"] = stop
+            if include_stop_str_in_output:
+                kwargs["include_stop_str_in_output"] = True
         if regex and self._structured_cls is not None:
             kwargs["structured_outputs"] = self._structured_cls(regex=regex)
         return self._sampling_cls(**kwargs)
@@ -376,7 +393,7 @@ class InProcVLLMBackend:
         step_images: list[Image.Image] = []
 
         if cfg.stateless_single_frame:
-            pil_img = Image.fromarray(canvas_rgb)
+            pil_img = self._resize_for_tier(Image.fromarray(canvas_rgb), use_thinking=use_thinking)
             step_images = [pil_img]
             user_suffix = "Emit one compact action." if compact else "Emit one computer_use call."
             prompt_text = f"{env_prefix}Task: {cfg.instruction}\n{user_suffix}"
@@ -427,7 +444,7 @@ class InProcVLLMBackend:
                     pending_user_msg = {"role": "user", "content": user_content}
 
             if pending_user_msg is None:
-                pil_img = Image.fromarray(canvas_rgb)
+                pil_img = self._resize_for_tier(Image.fromarray(canvas_rgb), use_thinking=use_thinking)
                 step_images = [pil_img]
                 pending_user_msg = {
                     "role": "user",
@@ -455,13 +472,21 @@ class InProcVLLMBackend:
 
         stuck_level = max(revisits, eff_repeat)
         max_tokens = cfg.max_tokens_think if use_thinking else (96 if compact else cfg.max_tokens_act)
+        include_stop = False
         if use_xml_jump and cfg.stateless_single_frame:
             stop: list[str] | None = ["</function>"]
+        elif compact and cfg.stateless_single_frame and not use_thinking:
+            stop = [")", "\n"]
+            include_stop = True
         elif compact and not use_thinking:
             stop = ["\n"]
         else:
             stop = None
-        regex = COMPACT_ACTION_REGEX if (compact and cfg.stateless_single_frame and not use_thinking) else None
+        regex = (
+            COMPACT_ACTION_REGEX
+            if (self.config.use_stateless_regex and compact and cfg.stateless_single_frame and not use_thinking)
+            else None
+        )
         sampling_params = self._make_sampling_params(
             max_tokens=max_tokens,
             temperature=(0.4 if stuck_level >= 2 else 0.0),
@@ -469,6 +494,7 @@ class InProcVLLMBackend:
             want_logprobs=(not cfg.stateless_single_frame),
             stop=stop,
             regex=regex,
+            include_stop_str_in_output=include_stop,
         )
 
         prompt_input: dict[str, Any] = {

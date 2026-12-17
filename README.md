@@ -16,21 +16,23 @@ Open-weight streaming computer-use and browser-use runtime built around embedded
   - Keyboard & control: `type("text",enter=0,clear=0)`, `key("combo")`, `wait(sec)`, `done("result")`, `fail("reason")`, plus environment verbs `goto("url")`, `back()` (browser) and `app("Name")` (macOS).
   - Supports `;`-separated compound chaining (`1..4` deterministic actions per turn).
 - **Opt-in Multi-Region P-frames (`src/pineapple/pframe.py`):** Clusters dirty tiles into `1..3` padded crops (`--pframe-mode multiregion --pframe-min-crop-px 448`), reaching `54–61 ms` TTFT and `100%` zero-shot crop box-hit accuracy for higher multi-tenant KV density.
+- **Adaptive dual-resolution S1 / S2 & verb-only entropy (`src/pineapple/engine.py`, `src/pineapple/backend.py`):** S1 full-frame turns default to `960×544` (`510` visual tokens, fitting strictly inside the `512`-token ViT CUDA graph bucket; `--s1-width 768 --s1-height 448` drops reactive TTFT to `67.9 ms`), while S2 thinking turns automatically use full `1280×720` resolution. `token_entropy_stats()` excludes coordinate digits and quoted text so spatial jitter does not trigger false S2 turns.
 - **Clients (`src/pineapple/clients/`):**
-  - `browser.py`: Headless Chromium CDP `Page.startScreencast` ring buffer, honest main-frame navigation tracking, and `document.getAnimations()`-gated paint settling (`~4–14 ms` static capture).
+  - `browser.py`: Headless Chromium CDP `Page.startScreencast` ring buffer, honest main-frame navigation tracking, concurrent capture + `env_state` overlap, and overlay-only `document.getAnimations()` paint settling (`>= 4,000 px²` targets).
   - `mac.py` + `mac_helper.swift`: Native macOS `ScreenCaptureKit`, `CGEvent`, `NSPasteboard`, and `OPEN_APP`.
 
 ## Benchmarks (1x 96 GB RTX PRO 6000 Blackwell, Unmodified `nvidia/Qwen3.8-27B-NVFP4`)
 
 | Workload | Result | Latency / Wall Clock | Notes |
 |---|---|---|---|
-| `moving_target` (25 rounds, WAN) | `25/25` hits (`0` misses) | `7.69 s` (`193.4/min`), `268.6 ms` p50 WAN (`200.0 ms` GPU) | `140.4 ms` TTFT + `59.6 ms` decode |
-| `shadcn_tasks` (live) | PASS | `2.80 s` (`6` steps, `0` S2) | `Status=In Progress`, `Priority=High` |
-| `saucedemo` (live) | PASS | `12.21 s` (`22` steps, `5` S2) | Full login, sort, cart, checkout |
-| `github_issues` (live) | PASS | `10.89 s` (`15` steps, `6` S2) | Filter `bug` label, open first issue |
-| `books_mystery` (live) | PASS | `2.45 s` (`5` steps, `1` S2) | 5-star Mystery book + price |
-| `wiki_blackwell` (live) | PASS | `0.91 s` (`2` steps, `0` S2) | Navigate to `Blackwell dies` table |
-| **5 Live Websites Total** | **`5/5` PASS** | **`29.25 s` total** | Down `46.4%` vs Lever 1 (`54.52 s`) |
+| `moving_target` (`960×544`, 25 rounds, WAN) | `25/25` hits (`0` misses) | `5.43 s` (`273.5/min`), `216.3 ms` p50 WAN (`164.3 ms` GPU) | `83.2 ms` TTFT + `81.1 ms` decode |
+| `moving_target` (`768×448`, 25 rounds, WAN) | `25/25` hits (`0` misses) | `5.62 s` (`263.3/min`), `192.6 ms` p50 WAN (`148.7 ms` GPU, `157.8 ms` min) | `67.9 ms` TTFT + `80.9 ms` decode |
+| `shadcn_tasks` (live) | PASS | `2.51 s` (`6` steps, `0` S2) | `78.1 ms` TTFT, `6.8x` vs initial `17.07 s` |
+| `saucedemo` (live) | PASS | `13.84 s` (`27` steps, `7` S2) | Full login, sort, cart, checkout |
+| `github_issues` (live) | PASS | `4.39 s` (`6` steps, `0` S2) | `-59.7%` vs `10.89 s` (`78.7 ms` TTFT) |
+| `books_mystery` (live) | PASS | `1.50 s` (`5` steps, `0` S2) | `-38.7%` vs `2.45 s` (`76.0 ms` TTFT) |
+| `wiki_blackwell` (live) | PASS | `1.02 s` (`3` steps, `0` S2) | `74.3 ms` TTFT, `Blackwell dies` table |
+| **5 Live Websites Total** | **`5/5` PASS** | **`23.26 s` total** | Down `57.3%` vs Lever 1 (`54.52 s`) |
 | `17`-verb zero-shot compliance | `17/17` (`100%`) | — | Includes 4-step chain + unseen verb |
 
 ## Quickstart

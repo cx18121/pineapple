@@ -550,8 +550,15 @@ class CDPBrowser:
                         {
                             "expression": (
                                 "new Promise(r => requestAnimationFrame(() => setTimeout(() => {"
-                                "  const n = document.getAnimations().filter(a => a.playState === 'running' && "
-                                "    (a.effect && a.effect.getTiming ? a.effect.getTiming().iterations : 1) !== Infinity).length;"
+                                "  const n = document.getAnimations().filter(a => {"
+                                "    if (a.playState !== 'running') return false;"
+                                "    const timing = a.effect && a.effect.getTiming ? a.effect.getTiming() : null;"
+                                "    if (timing && timing.iterations === Infinity) return false;"
+                                "    const el = a.effect && a.effect.target;"
+                                "    if (!el || !el.getBoundingClientRect) return false;"
+                                "    const rc = el.getBoundingClientRect();"
+                                "    return (rc.width * rc.height) >= 4000;"
+                                "  }).length;"
                                 "  r(n);"
                                 "}, 0)))"
                             ),
@@ -577,7 +584,7 @@ class CDPBrowser:
                         self._frame_event.clear()
                         if self._frames[-1][0] == last_seq:
                             try:
-                                await asyncio.wait_for(self._frame_event.wait(), timeout=min(0.045, rem))
+                                await asyncio.wait_for(self._frame_event.wait(), timeout=min(0.035, rem))
                             except asyncio.TimeoutError:
                                 break
                         cur_seq, _, cur_bytes = self._frames[-1]
@@ -590,7 +597,7 @@ class CDPBrowser:
                             last_bytes = cur_bytes
                         elif saw_change:
                             stable_frames += 1
-                            if stable_frames >= 2:
+                            if stable_frames >= 1:
                                 break
             if self._frames:
                 seq, _, raw_bytes = self._frames[-1]
@@ -900,14 +907,14 @@ class CDPBrowser:
             if 0 < abs(dx) <= 20:
                 dx *= 40
             await self.send("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": x or 640, "y": y or 360, "deltaX": dx, "deltaY": -dy})
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.025)
         elif kind == "wait":
             wait_s = float(act.get("wait_s") or 0.15)
             await asyncio.sleep(min(max(wait_s, 0.1), 5.0))
         if before_tabs:
             await self._attach_new_popup_if_any(before_tabs)
         for sub in act.get("extra_actions") or []:
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.012)
             await self.execute_action({**sub, "extra_actions": []}, check_popups=check_popups)
         return (time.perf_counter() - t0) * 1000.0
 
@@ -981,12 +988,17 @@ async def run_stream_benchmark(
                             break
 
                 settle_anim = 0.0 if (args.task == "moving_target" or args.stateless or step_idx == 0) else 0.18
-                rgb, cap_ms = await browser.capture_rgb(settle_anim_s=settle_anim)
-                cap_ms_list.append(cap_ms)
                 env_text = ""
                 if args.task != "moving_target" and not args.stateless:
-                    env_text = await browser.get_env_state()
+                    (rgb, cap_ms), env_text = await asyncio.gather(
+                        browser.capture_rgb(settle_anim_s=settle_anim),
+                        browser.get_env_state(),
+                    )
+                    cap_ms_list.append(cap_ms)
                     await ws.send(pack_json_msg(MSG_ENV_STATE, {"state": env_text}))
+                else:
+                    rgb, cap_ms = await browser.capture_rgb(settle_anim_s=settle_anim)
+                    cap_ms_list.append(cap_ms)
 
                 d0 = time.perf_counter()
                 frame_id = next_frame_id

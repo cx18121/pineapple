@@ -310,7 +310,7 @@ def test_inproc_multiregion_pframe_and_s2_keyframe_reset() -> None:
         f1[128:192, 960:1088] = (220, 40, 40)
 
         r0 = await be.step("mr", f0, 0)
-        assert r0.action == "wait" and eng.seen_prompts[0]["sizes"] == [(1280, 720)]
+        assert r0.action == "wait" and eng.seen_prompts[0]["sizes"] == [(960, 544)]
         assert be._sessions["mr"].pframe_streak == 0
 
         r1 = await be.step("mr", f1, 1)
