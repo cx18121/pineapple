@@ -1,14 +1,12 @@
-# Pineapple
-
-Low-latency streaming runtime for live browser and macOS computer use, built on embedded vLLM V1 (`DFlash2`) and open-weight vision-language models like `nvidia/Qwen3.8-27B-NVFP4`.
+Pineapple is a low-latency streaming runtime for live browser and macOS computer use, built on embedded vLLM V1 (`DFlash2`) and open-weight vision-language models like `nvidia/Qwen3.8-27B-NVFP4`.
 
 ## Optimizations
 
-Embedding vLLM V1 `AsyncLLM` inside the WebSocket server removes HTTP and JPEG serialization and feeds images through `Renderer.render_cmpl_async()` with per-image `multi_modal_uuids`. On Blackwell, `cudagraph_mm_encoder`, `max_prefill_cudagraph_capture_tokens=2048` (lifting the `512`-token eager cap), QK-norm + RoPE fusion, and `DFlash2` (`k=7`) on `FLASH_ATTN` keep vision, prefill, and in-place draft decode inside CUDA graphs. Keeping fast and thinking turns on the same Qwen prompt prefix preserves KV cache across mode switches, and [`cx18121/vllm` (`dflash-prefix-match-unit`)](https://github.com/cx18121/vllm/tree/dflash-prefix-match-unit) adds optional `--prefix-match-unit 64` caching (down from `1,664`-token blocks).
+The server runs vLLM V1 in process instead of over HTTP, avoiding per-frame HTTP and JPEG encoding overhead. On Blackwell, the vision encoder, prompt prefill (up to `2048` tokens), and `DFlash2` speculative drafting all run inside CUDA graphs. Fast and thinking turns share the same prompt prefix so the KV cache stays warm across mode switches, and [`cx18121/vllm` (`dflash-prefix-match-unit`)](https://github.com/cx18121/vllm/tree/dflash-prefix-match-unit) adds optional `--prefix-match-unit 64` caching so multi-turn prompts reuse cache every `64` tokens instead of every `1,664` tokens.
 
-Routine turns (S1, no thinking) run at `960x544` (`510` vision tokens) or `768x448` (`336` tokens), escalating to full `1280x720` thinking turns (S2) only on verb uncertainty (ignoring coordinate-digit jitter), stagnant repeats, or state revisits. Truncated S2 thoughts finish via a prefix-cached `\n</think>\n` continuation. Actions use single-line Python calls (`click(500,240); type("user"); key("Tab"); type("pass",enter=1)`) chaining up to `4` steps per turn, with optional `--pframe-mode multiregion` sending `1` to `3` changed-region crops (`@r:x,y` local or `@0:x,y` full screen) for multi-tenant KV density.
+Routine turns run without thinking tokens at `960x544` (or `768x448` for faster reactive tasks). The server escalates to a full `1280x720` thinking turn only when the model is uncertain about which action to take (measured on the action verb, not click coordinates), repeats an action without visual progress, or revisits a previous screen state. Actions use short single-line Python calls (`click(500,240); type("user"); key("Tab"); type("pass",enter=1)`) that chain up to `4` deterministic steps per turn, cutting decode tokens and round-trips. An optional `--pframe-mode multiregion` mode sends only cropped changed regions instead of full frames to reduce KV cache usage under concurrent sessions.
 
-Clients stream `32x32` dirty screen tiles over WebSocket, stay silent when idle, and call `AsyncLLM.abort()` if the screen jumps mid-generation. Headless Chromium reads CDP `Page.startScreencast`, overlaps capture with DOM state queries, and settles CSS animations only on animating elements `>= 4,000 px²`. macOS uses native Swift `ScreenCaptureKit` (`~3` to `4 ms` capture), direct `CGEvent` keystrokes for ASCII strings under `200` characters, and frontmost-app verification before chained shortcuts.
+Clients stream only `32x32` changed screen tiles over WebSocket, send nothing while the screen is idle, and cancel in-flight generations if the screen changes mid-turn. The browser client captures headless Chromium frames over CDP screencast and waits for page animations only when a large overlay or menu is animating. The macOS client uses a native Swift helper (`ScreenCaptureKit` and `CGEvent`) for low-latency capture, direct ASCII keystrokes, and verifying app focus before chained shortcuts.
 
 ## Benchmarks
 
@@ -30,11 +28,11 @@ Requires Python `3.12+` and `uv`. Browser use requires local Chromium or Chrome 
 ```bash
 uv sync && uv run pytest -v
 
-# Run on GPU host (add --prefix-match-unit 64 if using forked vllm, or --s1-width 768 --s1-height 448 for max speed but decreased accuracy)
+# run on GPU host (add --prefix-match-unit 64 if using forked vllm, or --s1-width 768 --s1-height 448 for max speed but decreased accuracy)
 uv run pineapple serve --host 0.0.0.0 --port 8765 --backend vllm-inproc \
   --model nvidia/Qwen3.8-27B-NVFP4 --spec-mode dflash2 --max-model-len 32768
 
-# Browser benchmark
+# browser benchmark
 uv run pineapple browser --server-url ws://<gpu-host>:8765 --task moving_target --stateless --rounds 25
 
 # browser use task

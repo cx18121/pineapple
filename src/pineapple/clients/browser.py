@@ -925,7 +925,7 @@ class CDPBrowser:
                             "awaitPromise": True,
                             "returnByValue": True,
                         },
-                        timeout=0.06,
+                        timeout=0.15,
                     )
                     raf1_ts = (res.get("result") or {}).get("value")
                     if raf1_ts is not None and (self._frame_seq - self._min_capture_seq) >= 2:
